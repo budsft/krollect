@@ -1,0 +1,567 @@
+use axum::{
+    Router,
+    body::Body,
+    http::{Request, StatusCode},
+};
+use http_body_util::BodyExt;
+use krollect::{AppState, Settings, api};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+use tower::util::ServiceExt;
+use uuid::Uuid;
+
+struct TestApp {
+    router: Router,
+    state: AppState,
+    _dir: TempDir,
+}
+
+async fn app() -> TestApp {
+    let dir = tempfile::tempdir().unwrap();
+    let database_url = format!("sqlite://{}", dir.path().join("krollect.db").display());
+    let ingest = hex::encode(Sha256::digest(b"ingest-token"));
+    let read = hex::encode(Sha256::digest(b"read-token"));
+    let admin = hex::encode(Sha256::digest(b"admin-token"));
+    let settings = Settings {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_url,
+        asset_dir: dir.path().join("assets"),
+        ingest_token_sha256: Some(ingest),
+        read_token_sha256: Some(read),
+        admin_token_sha256: Some(admin),
+    };
+    let state = AppState::from_settings(&settings).await.unwrap();
+    TestApp {
+        router: api::router(state.clone()),
+        state,
+        _dir: dir,
+    }
+}
+
+async fn body_json(response: axum::response::Response) -> serde_json::Value {
+    serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+}
+
+#[test]
+fn checked_in_openapi_covers_the_versioned_contract() {
+    let document: serde_json::Value =
+        serde_json::from_str(include_str!("../openapi.json")).expect("OpenAPI must be valid JSON");
+    for path in [
+        "/api/v1/sync/progress",
+        "/api/v1/games/{source}/{sourceGameId}/catalogs/{language}",
+        "/api/v1/assets/missing",
+        "/api/v1/assets/{sha256}",
+        "/api/v1/games",
+        "/api/v1/games/{source}/{sourceGameId}",
+        "/api/v1/games/{source}/{sourceGameId}/progress",
+        "/api/v1/games/{source}/{sourceGameId}/sessions",
+    ] {
+        assert!(
+            document["paths"].get(path).is_some(),
+            "missing OpenAPI path {path}"
+        );
+    }
+    assert_eq!(
+        document["components"]["schemas"]["AchievementStatus"]["properties"]["unlocked"]["type"],
+        "boolean"
+    );
+}
+
+#[tokio::test]
+async fn progress_is_idempotent_and_conflicts_roll_back() {
+    let TestApp { router, _dir, .. } = app().await;
+    let session_id = Uuid::new_v4();
+    let payload = serde_json::json!({
+        "source": "steam",
+        "sourceGameId": "480",
+        "sessions": [{"sessionId": session_id, "durationSeconds": 30, "endedAt": "2026-09-19T00:00:00Z"}],
+        "achievements": [{"achievementKey": "A", "unlockedAt": "2026-09-18T00:00:00Z"}]
+    });
+    let request = |payload: serde_json::Value| {
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/sync/progress")
+            .header("authorization", "Bearer ingest-token")
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap()
+    };
+    let response = router
+        .clone()
+        .oneshot(request(payload.clone()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let json = body_json(response).await;
+    assert_eq!(json["sessions"]["inserted"], 1);
+    assert_eq!(json["achievements"]["inserted"], 1);
+
+    let response = router.clone().oneshot(request(payload)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let json = body_json(response).await;
+    assert_eq!(json["sessions"]["unchanged"], 1);
+    assert_eq!(json["achievements"]["unchanged"], 1);
+
+    let conflicting = serde_json::json!({
+        "source": "steam", "sourceGameId": "480",
+        "sessions": [
+            {"sessionId": Uuid::new_v4(), "durationSeconds": 99, "endedAt": "2026-09-20T00:00:00Z"},
+            {"sessionId": session_id, "durationSeconds": 31, "endedAt": "2026-09-19T00:00:00Z"}
+        ],
+        "achievements": [{"achievementKey": "B", "unlockedAt": null}]
+    });
+    let response = router.clone().oneshot(request(conflicting)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/games")
+                .header("authorization", "Bearer read-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let json = body_json(response).await;
+    assert_eq!(json["games"][0]["unlockedAchievementCount"], 1);
+    assert_eq!(json["games"][0]["totalPlaytimeSeconds"], 30);
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/games/steam/480/sessions")
+                .header("authorization", "Bearer read-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let json = body_json(response).await;
+    assert_eq!(json["sessions"].as_array().unwrap().len(), 1);
+
+    let cross_game = serde_json::json!({
+        "source": "steam", "sourceGameId": "620",
+        "sessions": [{"sessionId": session_id, "durationSeconds": 30, "endedAt": "2026-09-19T00:00:00Z"}],
+        "achievements": []
+    });
+    let response = router.oneshot(request(cross_game)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn concurrent_duplicate_progress_is_serialized_without_busy_errors() {
+    let TestApp { router, _dir, .. } = app().await;
+    let payload = serde_json::json!({
+        "source": "steam",
+        "sourceGameId": "480",
+        "sessions": [{
+            "sessionId": "33333333-3333-4333-8333-333333333333",
+            "durationSeconds": 17,
+            "endedAt": "2026-09-19T14:00:00Z"
+        }],
+        "achievements": [{"achievementKey": "CONCURRENT", "unlockedAt": null}]
+    })
+    .to_string();
+    let mut requests = tokio::task::JoinSet::new();
+    for _ in 0..32 {
+        let router = router.clone();
+        let payload = payload.clone();
+        requests.spawn(async move {
+            router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/sync/progress")
+                        .header("authorization", "Bearer ingest-token")
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+    }
+    let mut inserted = 0;
+    let mut unchanged = 0;
+    while let Some(result) = requests.join_next().await {
+        let response = result.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = body_json(response).await;
+        inserted += json["sessions"]["inserted"].as_u64().unwrap();
+        unchanged += json["sessions"]["unchanged"].as_u64().unwrap();
+    }
+    assert_eq!(inserted, 1);
+    assert_eq!(unchanged, 31);
+}
+
+#[tokio::test]
+async fn playtime_overflow_rejects_and_rolls_back_the_batch() {
+    let TestApp { router, _dir, .. } = app().await;
+    let payload = serde_json::json!({
+        "source": "steam",
+        "sourceGameId": "999",
+        "sessions": [
+            {
+                "sessionId": "44444444-4444-4444-8444-444444444444",
+                "durationSeconds": i64::MAX,
+                "endedAt": "2026-09-19T14:00:00Z"
+            },
+            {
+                "sessionId": "55555555-5555-4555-8555-555555555555",
+                "durationSeconds": 1,
+                "endedAt": "2026-09-19T15:00:00Z"
+            }
+        ],
+        "achievements": []
+    });
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sync/progress")
+                .header("authorization", "Bearer ingest-token")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let json = body_json(response).await;
+    assert_eq!(json["error"]["code"], "playtime_overflow");
+
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/games/steam/999")
+                .header("authorization", "Bearer read-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn catalog_negotiates_assets_and_asset_is_content_addressed() {
+    let TestApp {
+        router,
+        state,
+        _dir,
+    } = app().await;
+    let image = b"\x89PNG\r\n\x1a\nfixture";
+    let hash = hex::encode(Sha256::digest(image));
+    let catalog = serde_json::json!({
+        "provider": "krotrek", "fetchedAt": "2026-09-19T00:00:00Z", "completeness": "complete",
+        "achievements": [{"apiName": "A", "displayName": "A", "lockedAssetSha256": hash, "lockedAssetMimeType": "image/png"}]
+    });
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/games/steam/480/catalogs/english")
+                .header("authorization", "Bearer ingest-token")
+                .header("content-type", "application/json")
+                .body(Body::from(catalog.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let json = body_json(response).await;
+    assert_eq!(json["missingAssetHashes"][0], hash);
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/assets/{hash}"))
+                .header("authorization", "Bearer ingest-token")
+                .header("content-type", "image/png")
+                .body(Body::from(image.to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/assets/{hash}"))
+                .header("authorization", "Bearer read-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["cache-control"],
+        "private, max-age=31536000, immutable"
+    );
+    assert_eq!(response.headers()["etag"], format!("\"{hash}\"").as_str());
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(bytes.starts_with(b"\x89PNG"));
+
+    tokio::fs::write(state.assets.path_for(&hash), b"corrupt")
+        .await
+        .unwrap();
+    let response = api::router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/assets/missing")
+                .header("authorization", "Bearer ingest-token")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"hashes": [hash]}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let json = body_json(response).await;
+    assert_eq!(json["missingAssetHashes"][0], hash);
+    let response = api::router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/assets/{hash}"))
+                .header("authorization", "Bearer ingest-token")
+                .header("content-type", "image/png")
+                .body(Body::from(image.to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let repaired = tokio::fs::read(state.assets.path_for(&hash)).await.unwrap();
+    assert_eq!(repaired, image);
+}
+
+#[tokio::test]
+async fn unknown_time_unlocks_and_provider_catalogs_are_merged() {
+    let TestApp { router, _dir, .. } = app().await;
+    let progress = serde_json::json!({
+        "source": "steam", "sourceGameId": "480", "sessions": [],
+        "achievements": [{"achievementKey": "UNDEFINED", "unlockedAt": null}]
+    });
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sync/progress")
+                .header("authorization", "Bearer ingest-token")
+                .header("content-type", "application/json")
+                .body(Body::from(progress.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    for catalog in [
+        serde_json::json!({
+            "provider": "official_steam", "fetchedAt": "2026-09-19T00:00:00Z",
+            "completeness": "complete",
+            "achievements": [{"apiName": "A", "displayName": "Official title"}]
+        }),
+        serde_json::json!({
+            "provider": "local", "fetchedAt": "2026-09-20T00:00:00Z",
+            "completeness": "partial",
+            "achievements": [{"apiName": "B", "displayName": "Local only"}]
+        }),
+        serde_json::json!({
+            "provider": "official_steam", "fetchedAt": "2026-09-21T00:00:00Z",
+            "completeness": "partial", "achievements": [{"apiName": "A"}]
+        }),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/games/steam/480/catalogs/english")
+                    .header("authorization", "Bearer ingest-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(catalog.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/games/steam/480/progress?language=english")
+                .header("authorization", "Bearer read-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let json = body_json(response).await;
+    let achievements = json["achievements"].as_array().unwrap();
+    assert_eq!(achievements.len(), 3);
+    assert_eq!(achievements[0]["apiName"], "A");
+    assert_eq!(achievements[0]["title"], "Official title");
+    assert_eq!(achievements[1]["apiName"], "B");
+    assert_eq!(achievements[2]["apiName"], "UNDEFINED");
+    assert_eq!(achievements[2]["unlocked"], true);
+    assert!(achievements[2]["unlockedAt"].is_null());
+}
+
+#[tokio::test]
+async fn catalog_contract_requires_snapshot_fields_and_accepts_more_than_two_mebibytes() {
+    let TestApp { router, _dir, .. } = app().await;
+    let incomplete = serde_json::json!({
+        "provider": "official_steam", "fetchedAt": "2026-09-19T00:00:00Z"
+    });
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/games/steam/480/catalogs/english")
+                .header("authorization", "Bearer ingest-token")
+                .header("content-type", "application/json")
+                .body(Body::from(incomplete.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let achievements = (0..5_200)
+        .map(|index| {
+            serde_json::json!({
+                "apiName": format!("ACH_{index}"),
+                "description": "x".repeat(400)
+            })
+        })
+        .collect::<Vec<_>>();
+    let catalog = serde_json::json!({
+        "provider": "official_steam", "fetchedAt": "2026-09-19T00:00:00Z",
+        "completeness": "complete", "achievements": achievements
+    });
+    let body = catalog.to_string();
+    assert!(body.len() > 2 * 1024 * 1024);
+    assert!(body.len() < 4 * 1024 * 1024);
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/games/steam/480/catalogs/english")
+                .header("authorization", "Bearer ingest-token")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn protected_reads_and_malformed_json_are_structured() {
+    let TestApp { router, _dir, .. } = app().await;
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/games")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let json = body_json(response).await;
+    assert_eq!(json["error"]["code"], "unauthorized");
+    for authorization in ["Basic abc", "Bearer ", "Bearer wrong-token"] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/games")
+                    .header("authorization", authorization)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/games")
+                .header("authorization", "Bearer ingest-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let empty_progress = serde_json::json!({
+        "source": "steam", "sourceGameId": "480", "sessions": [], "achievements": []
+    });
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sync/progress")
+                .header("authorization", "Bearer read-token")
+                .header("content-type", "application/json")
+                .body(Body::from(empty_progress.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    for request in [
+        Request::builder()
+            .uri("/api/v1/games")
+            .header("authorization", "Bearer admin-token")
+            .body(Body::empty())
+            .unwrap(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/sync/progress")
+            .header("authorization", "Bearer admin-token")
+            .header("content-type", "application/json")
+            .body(Body::from(empty_progress.to_string()))
+            .unwrap(),
+    ] {
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sync/progress")
+                .header("authorization", "Bearer ingest-token")
+                .header("content-type", "application/json")
+                .body(Body::from("not-json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let json = body_json(response).await;
+    assert_eq!(json["error"]["code"], "invalid_json");
+}

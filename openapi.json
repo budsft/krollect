@@ -1,0 +1,65 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Krollect API",
+    "version": "0.1.0",
+    "description": "Authoritative playtime and achievement storage for Krotrek. Timestamps are RFC3339 on the wire and stored as Unix milliseconds."
+  },
+  "servers": [{"url": "/"}],
+  "security": [{"bearerAuth": []}],
+  "paths": {
+    "/health/live": {"get": {"security": [], "responses": {"200": {"description": "Process is alive"}}}},
+    "/health/ready": {"get": {"security": [], "responses": {"200": {"description": "Database and asset storage are ready"}, "503": {"description": "Dependency is unavailable"}}}},
+    "/api/v1/sync/progress": {
+      "post": {
+        "summary": "Ingest idempotent Krotrek progress",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProgressRequest"}}}},
+        "responses": {"200": {"description": "Committed counts", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProgressResponse"}}}}, "409": {"description": "Session UUID conflict"}}
+      }
+    },
+    "/api/v1/games/{source}/{sourceGameId}/catalogs/{language}": {
+      "put": {
+        "summary": "Upload a normalized achievement catalog",
+        "parameters": [{"$ref": "#/components/parameters/source"}, {"$ref": "#/components/parameters/sourceGameId"}, {"$ref": "#/components/parameters/language"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CatalogRequest"}}}},
+        "responses": {"200": {"description": "Catalog committed", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CatalogResponse"}}}}, "409": {"description": "Stale or conflicting catalog"}}
+      }
+    },
+    "/api/v1/assets/missing": {
+      "post": {
+        "summary": "Return referenced assets not yet stored",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["hashes"], "properties": {"hashes": {"type": "array", "maxItems": 10000, "items": {"$ref": "#/components/schemas/Sha256"}}}}}}},
+        "responses": {"200": {"description": "Missing hashes", "content": {"application/json": {"schema": {"type": "object", "required": ["missingAssetHashes"], "properties": {"missingAssetHashes": {"type": "array", "items": {"$ref": "#/components/schemas/Sha256"}}}}}}}}
+      }
+    },
+    "/api/v1/assets/{sha256}": {
+      "parameters": [{"name": "sha256", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/Sha256"}}],
+      "put": {"summary": "Atomically store a content-addressed image", "requestBody": {"required": true, "content": {"image/png": {}, "image/jpeg": {}, "image/webp": {}, "image/gif": {}, "image/avif": {}}}, "responses": {"200": {"description": "Stored or already present"}}},
+      "get": {"summary": "Read an image", "responses": {"200": {"description": "Image bytes"}, "304": {"description": "ETag matches"}}}
+    },
+    "/api/v1/games": {"get": {"summary": "List game summaries", "parameters": [{"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}}, {"name": "cursor", "in": "query", "schema": {"type": "string"}}], "responses": {"200": {"description": "Page of games"}}}},
+    "/api/v1/games/{source}/{sourceGameId}": {"get": {"summary": "Read a game summary", "parameters": [{"$ref": "#/components/parameters/source"}, {"$ref": "#/components/parameters/sourceGameId"}], "responses": {"200": {"description": "Game summary"}}}},
+    "/api/v1/games/{source}/{sourceGameId}/progress": {"get": {"summary": "Read recent sessions and localized achievements", "parameters": [{"$ref": "#/components/parameters/source"}, {"$ref": "#/components/parameters/sourceGameId"}, {"name": "language", "in": "query", "schema": {"type": "string", "default": "english"}}], "responses": {"200": {"description": "Game progress", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GameProgress"}}}}}}},
+    "/api/v1/games/{source}/{sourceGameId}/sessions": {"get": {"summary": "Read paginated sessions", "parameters": [{"$ref": "#/components/parameters/source"}, {"$ref": "#/components/parameters/sourceGameId"}, {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 50}}, {"name": "cursor", "in": "query", "schema": {"type": "string"}}], "responses": {"200": {"description": "Page of sessions", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SessionList"}}}}}}}
+  },
+  "components": {
+    "securitySchemes": {"bearerAuth": {"type": "http", "scheme": "bearer"}},
+    "parameters": {
+      "source": {"name": "source", "in": "path", "required": true, "schema": {"type": "string", "enum": ["steam"]}},
+      "sourceGameId": {"name": "sourceGameId", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[1-9][0-9]*$"}},
+      "language": {"name": "language", "in": "path", "required": true, "schema": {"type": "string"}}
+    },
+    "schemas": {
+      "Sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+      "Timestamp": {"oneOf": [{"type": "string", "format": "date-time"}, {"type": "integer", "minimum": 0}], "description": "RFC3339 is preferred; numeric values are Unix milliseconds."},
+      "ProgressRequest": {"type": "object", "required": ["source", "sourceGameId", "sessions", "achievements"], "properties": {"source": {"type": "string", "enum": ["steam"]}, "sourceGameId": {"type": "string"}, "sessions": {"type": "array", "maxItems": 100, "items": {"type": "object", "required": ["sessionId", "durationSeconds", "endedAt"], "properties": {"sessionId": {"type": "string", "format": "uuid"}, "durationSeconds": {"type": "integer", "minimum": 0}, "endedAt": {"$ref": "#/components/schemas/Timestamp"}}}}, "achievements": {"type": "array", "maxItems": 100, "items": {"type": "object", "required": ["achievementKey"], "properties": {"achievementKey": {"type": "string", "maxLength": 256}, "unlockedAt": {"$ref": "#/components/schemas/Timestamp"}}}}}},
+      "ProgressResponse": {"type": "object", "required": ["sessions", "achievements"], "properties": {"sessions": {"type": "object", "properties": {"inserted": {"type": "integer"}, "unchanged": {"type": "integer"}}}, "achievements": {"type": "object", "properties": {"inserted": {"type": "integer"}, "updated": {"type": "integer"}, "unchanged": {"type": "integer"}}}}},
+      "CatalogRequest": {"type": "object", "required": ["provider", "fetchedAt", "completeness", "achievements"], "properties": {"provider": {"type": "string"}, "fetchedAt": {"$ref": "#/components/schemas/Timestamp"}, "completeness": {"type": "string", "enum": ["complete", "partial", "degraded"]}, "contentDigest": {"$ref": "#/components/schemas/Sha256"}, "achievements": {"type": "array", "maxItems": 10000, "items": {"type": "object", "required": ["apiName"], "properties": {"apiName": {"type": "string", "maxLength": 256}, "displayName": {"type": "string"}, "description": {"type": "string"}, "hidden": {"type": "boolean"}, "rarityPercent": {"type": "number", "minimum": 0, "maximum": 100}, "lockedAssetSha256": {"$ref": "#/components/schemas/Sha256"}, "lockedAssetMimeType": {"type": "string"}, "lockedAssetSourceUrl": {"type": "string", "format": "uri"}, "unlockedAssetSha256": {"$ref": "#/components/schemas/Sha256"}, "unlockedAssetMimeType": {"type": "string"}, "unlockedAssetSourceUrl": {"type": "string", "format": "uri"}}}}}},
+      "CatalogResponse": {"type": "object", "required": ["revision", "missingAssetHashes"], "properties": {"revision": {"type": "integer"}, "missingAssetHashes": {"type": "array", "items": {"$ref": "#/components/schemas/Sha256"}}}},
+      "Session": {"type": "object", "required": ["id", "durationSeconds", "endedAt", "receivedAt"], "properties": {"id": {"type": "string", "format": "uuid"}, "durationSeconds": {"type": "integer", "minimum": 0}, "endedAt": {"type": "integer"}, "receivedAt": {"type": "integer"}}},
+      "SessionList": {"type": "object", "required": ["sessions"], "properties": {"sessions": {"type": "array", "items": {"$ref": "#/components/schemas/Session"}}, "nextCursor": {"type": ["string", "null"]}}},
+      "AchievementStatus": {"type": "object", "required": ["apiName", "hidden", "unlocked"], "properties": {"apiName": {"type": "string"}, "title": {"type": ["string", "null"]}, "description": {"type": ["string", "null"]}, "hidden": {"type": "boolean"}, "rarity": {"type": ["number", "null"]}, "unlocked": {"type": "boolean"}, "unlockedAt": {"type": ["integer", "null"]}, "lockedAssetHash": {"oneOf": [{"$ref": "#/components/schemas/Sha256"}, {"type": "null"}]}, "unlockedAssetHash": {"oneOf": [{"$ref": "#/components/schemas/Sha256"}, {"type": "null"}]}}},
+      "GameProgress": {"type": "object", "required": ["game", "sessions", "achievements"], "properties": {"game": {"type": "object"}, "sessions": {"type": "array", "items": {"$ref": "#/components/schemas/Session"}}, "achievements": {"type": "array", "items": {"$ref": "#/components/schemas/AchievementStatus"}}}}
+    }
+  }
+}

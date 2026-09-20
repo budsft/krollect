@@ -1,0 +1,28 @@
+[Unit]
+Description=Krollect authoritative progress server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=krollect
+Group=krollect
+WorkingDirectory=/var/lib/krollect
+EnvironmentFile=-/etc/krollect/krollect.env
+ExecStart=/usr/local/bin/krollect
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/krollect
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
+

@@ -1,0 +1,362 @@
+use axum::{
+    Json, Router,
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, FromRequest, Path, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+    routing::{get, post, put},
+};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use tower::{ServiceBuilder, limit::ConcurrencyLimitLayer};
+use tower_http::{limit::RequestBodyLimitLayer, trace::TraceLayer};
+
+use crate::{
+    AppState,
+    assets::MAX_ASSET_BYTES,
+    auth::{Auth, Scope},
+    error::ApiError,
+    models::{
+        CatalogRequest, MAX_ASSET_HASHES, MissingAssetsRequest, ProgressRequest, validate_game,
+        validate_language, validate_sha256,
+    },
+};
+
+const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/health/live", get(live))
+        .route("/health/ready", get(ready))
+        .route("/openapi.json", get(openapi))
+        .route(
+            "/api/v1/sync/progress",
+            post(sync_progress).layer(RequestBodyLimitLayer::new(256 * 1024)),
+        )
+        .route(
+            "/api/v1/games/{source}/{source_game_id}/catalogs/{language}",
+            put(upload_catalog).layer(RequestBodyLimitLayer::new(MAX_CATALOG_BYTES)),
+        )
+        .route(
+            "/api/v1/assets/missing",
+            post(missing_assets).layer(RequestBodyLimitLayer::new(256 * 1024)),
+        )
+        .route(
+            "/api/v1/assets/{sha256}",
+            put(upload_asset)
+                .get(download_asset)
+                .layer(RequestBodyLimitLayer::new(MAX_ASSET_BYTES)),
+        )
+        .route("/api/v1/games", get(list_games))
+        .route("/api/v1/games/{source}/{source_game_id}", get(game_summary))
+        .route(
+            "/api/v1/games/{source}/{source_game_id}/progress",
+            get(game_progress),
+        )
+        .route(
+            "/api/v1/games/{source}/{source_game_id}/sessions",
+            get(game_sessions),
+        )
+        .with_state(state)
+        .layer(
+            ServiceBuilder::new()
+                .layer(TraceLayer::new_for_http())
+                .layer(ConcurrencyLimitLayer::new(256))
+                .layer(axum::middleware::from_fn(request_timeout)),
+        )
+        .layer(DefaultBodyLimit::disable())
+}
+
+async fn request_timeout(request: axum::extract::Request, next: Next) -> Response {
+    match tokio::time::timeout(std::time::Duration::from_secs(30), next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => ApiError::RequestTimeout.into_response(),
+    }
+}
+
+struct ApiJson<T>(T);
+
+impl<S, T> FromRequest<S> for ApiJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(
+        request: axum::extract::Request,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        match axum::Json::<T>::from_request(request, state).await {
+            Ok(axum::Json(value)) => Ok(Self(value)),
+            Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                Err(ApiError::PayloadTooLarge)
+            }
+            Err(rejection) => Err(ApiError::bad_request("invalid_json", rejection.body_text())),
+        }
+    }
+}
+
+async fn live() -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "ok",
+        database: None,
+        assets: None,
+    })
+}
+
+async fn ready(State(state): State<AppState>) -> Result<Json<HealthResponse>, ApiError> {
+    state.db.ping().await?;
+    tokio::fs::metadata(state.assets.root())
+        .await
+        .map_err(|error| {
+            tracing::error!(error = %error, "asset directory is not ready");
+            ApiError::Internal
+        })?;
+    Ok(Json(HealthResponse {
+        status: "ok",
+        database: Some("ok"),
+        assets: Some("ok"),
+    }))
+}
+
+#[derive(Debug, Serialize)]
+struct HealthResponse {
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    database: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assets: Option<&'static str>,
+}
+
+async fn openapi() -> Response {
+    let mut response = Response::new(Body::from(include_str!("../openapi.json")));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+async fn sync_progress(
+    State(state): State<AppState>,
+    auth: Auth,
+    ApiJson(request): ApiJson<ProgressRequest>,
+) -> Result<Json<crate::models::ProgressResponse>, ApiError> {
+    auth.require(Scope::Ingest)?;
+    Ok(Json(state.db.ingest_progress(&request).await?))
+}
+
+async fn upload_catalog(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((source, source_game_id, language)): Path<(String, String, String)>,
+    ApiJson(request): ApiJson<CatalogRequest>,
+) -> Result<Json<crate::models::CatalogResponse>, ApiError> {
+    auth.require(Scope::Ingest)?;
+    let mut response = state
+        .db
+        .ingest_catalog(&source, &source_game_id, &language, &request)
+        .await?;
+    let hashes = state
+        .db
+        .catalog_asset_hashes(&source, &source_game_id, &language, &request.provider)
+        .await?;
+    let mut missing = Vec::new();
+    for hash in hashes {
+        if !state.assets.is_available(&state.db, &hash).await {
+            missing.push(hash);
+        }
+    }
+    response.missing_asset_hashes = missing;
+    Ok(Json(response))
+}
+
+async fn missing_assets(
+    State(state): State<AppState>,
+    auth: Auth,
+    ApiJson(request): ApiJson<MissingAssetsRequest>,
+) -> Result<Json<crate::models::MissingAssetsResponse>, ApiError> {
+    auth.require(Scope::Ingest)?;
+    if request.hashes.len() > MAX_ASSET_HASHES {
+        return Err(ApiError::bad_request(
+            "too_many_hashes",
+            format!("at most {MAX_ASSET_HASHES} hashes may be checked"),
+        ));
+    }
+    for hash in &request.hashes {
+        validate_sha256(hash)?;
+    }
+    let database_missing = state.db.missing_assets(&request.hashes).await?.missing;
+    let mut missing = Vec::new();
+    for hash in request.hashes {
+        if database_missing.contains(&hash) || !state.assets.is_available(&state.db, &hash).await {
+            missing.push(hash);
+        }
+    }
+    Ok(Json(crate::models::MissingAssetsResponse { missing }))
+}
+
+async fn upload_asset(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(sha256): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    auth.require(Scope::Ingest)?;
+    validate_sha256(&sha256)?;
+    let mime_type = headers
+        .get(header::CONTENT_TYPE)
+        .ok_or_else(|| ApiError::bad_request("missing_content_type", "Content-Type is required"))?
+        .to_str()
+        .map_err(|_| ApiError::bad_request("invalid_content_type", "Content-Type is invalid"))?;
+    if mime_type.contains(';') {
+        return Err(ApiError::bad_request(
+            "invalid_content_type",
+            "Content-Type must be a supported image mime type without parameters",
+        ));
+    }
+    state
+        .assets
+        .put(&state.db, &sha256, mime_type, &body)
+        .await?;
+    Ok(StatusCode::OK)
+}
+
+async fn download_asset(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path(sha256): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    auth.require(Scope::Read)?;
+    let (mime_type, bytes) = state.assets.read(&state.db, &sha256).await?;
+    let etag = format!("\"{sha256}\"");
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == etag)
+    {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=31536000, immutable"),
+        );
+        response.headers_mut().insert(
+            header::ETAG,
+            HeaderValue::from_str(&etag).map_err(|_| ApiError::Internal)?,
+        );
+        return Ok(response);
+    }
+    let mut response = Response::new(Body::from(bytes));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&mime_type).map_err(|_| ApiError::Internal)?,
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=31536000, immutable"),
+    );
+    response.headers_mut().insert(
+        header::ETAG,
+        HeaderValue::from_str(&etag).map_err(|_| ApiError::Internal)?,
+    );
+    Ok(response)
+}
+
+#[derive(Debug, Deserialize)]
+struct Pagination {
+    #[serde(default = "default_limit")]
+    limit: i64,
+    cursor: Option<String>,
+}
+
+fn default_limit() -> i64 {
+    50
+}
+
+async fn list_games(
+    State(state): State<AppState>,
+    auth: Auth,
+    Query(query): Query<Pagination>,
+) -> Result<Json<crate::models::GameListResponse>, ApiError> {
+    auth.require(Scope::Read)?;
+    if !(1..=100).contains(&query.limit) {
+        return Err(ApiError::bad_request(
+            "invalid_limit",
+            "limit must be between 1 and 100",
+        ));
+    }
+    Ok(Json(
+        state
+            .db
+            .list_games(query.limit, query.cursor.as_deref())
+            .await?,
+    ))
+}
+
+async fn game_summary(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((source, source_game_id)): Path<(String, String)>,
+) -> Result<Json<crate::models::GameSummary>, ApiError> {
+    auth.require(Scope::Read)?;
+    validate_game(&source, &source_game_id)?;
+    Ok(Json(state.db.game_summary(&source, &source_game_id).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct LanguageQuery {
+    #[serde(default = "default_language")]
+    language: String,
+}
+
+fn default_language() -> String {
+    "english".to_owned()
+}
+
+async fn game_progress(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((source, source_game_id)): Path<(String, String)>,
+    Query(query): Query<LanguageQuery>,
+) -> Result<Json<crate::models::GameProgressResponse>, ApiError> {
+    auth.require(Scope::Read)?;
+    validate_game(&source, &source_game_id)?;
+    validate_language(&query.language)?;
+    Ok(Json(
+        state
+            .db
+            .game_progress(&source, &source_game_id, &query.language)
+            .await?,
+    ))
+}
+
+async fn game_sessions(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((source, source_game_id)): Path<(String, String)>,
+    Query(query): Query<Pagination>,
+) -> Result<Json<crate::models::SessionListResponse>, ApiError> {
+    auth.require(Scope::Read)?;
+    validate_game(&source, &source_game_id)?;
+    if !(1..=1000).contains(&query.limit) {
+        return Err(ApiError::bad_request(
+            "invalid_limit",
+            "limit must be between 1 and 1000",
+        ));
+    }
+    Ok(Json(
+        state
+            .db
+            .list_sessions(
+                &source,
+                &source_game_id,
+                query.limit,
+                query.cursor.as_deref(),
+            )
+            .await?,
+    ))
+}

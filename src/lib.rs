@@ -1,0 +1,117 @@
+pub mod api;
+pub mod assets;
+pub mod auth;
+pub mod db;
+pub mod error;
+pub mod models;
+
+use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+
+use auth::TokenSet;
+use db::Database;
+use error::ApiError;
+
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub bind_addr: SocketAddr,
+    pub database_url: String,
+    pub asset_dir: PathBuf,
+    pub ingest_token_sha256: Option<String>,
+    pub read_token_sha256: Option<String>,
+    pub admin_token_sha256: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 8787)),
+            database_url: "sqlite://krollect.db".to_owned(),
+            asset_dir: PathBuf::from("./data/assets"),
+            ingest_token_sha256: None,
+            read_token_sha256: None,
+            admin_token_sha256: None,
+        }
+    }
+}
+
+impl Settings {
+    pub fn from_env() -> Result<Self, String> {
+        let defaults = Self::default();
+        let bind_addr = std::env::var("KROLLECT_BIND_ADDR")
+            .unwrap_or_else(|_| defaults.bind_addr.to_string())
+            .parse()
+            .map_err(|error| format!("KROLLECT_BIND_ADDR is invalid: {error}"))?;
+        Ok(Self {
+            bind_addr,
+            database_url: std::env::var("KROLLECT_DATABASE_URL").unwrap_or(defaults.database_url),
+            asset_dir: std::env::var("KROLLECT_ASSET_DIR")
+                .map(PathBuf::from)
+                .unwrap_or(defaults.asset_dir),
+            ingest_token_sha256: std::env::var("KROLLECT_INGEST_TOKEN_SHA256").ok(),
+            read_token_sha256: std::env::var("KROLLECT_READ_TOKEN_SHA256").ok(),
+            admin_token_sha256: std::env::var("KROLLECT_ADMIN_TOKEN_SHA256").ok(),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Database,
+    pub assets: assets::AssetStore,
+    pub auth: Arc<TokenSet>,
+}
+
+impl AppState {
+    pub async fn from_settings(settings: &Settings) -> Result<Self, ApiError> {
+        let db = Database::connect(&settings.database_url).await?;
+        let assets = assets::AssetStore::new(&settings.asset_dir).await?;
+        let auth = TokenSet::from_env_values(
+            settings.ingest_token_sha256.as_deref(),
+            settings.read_token_sha256.as_deref(),
+            settings.admin_token_sha256.as_deref(),
+        )
+        .map_err(|error| ApiError::bad_request("invalid_token_configuration", error))?;
+        Ok(Self {
+            db,
+            assets,
+            auth: Arc::new(auth),
+        })
+    }
+
+    #[cfg(test)]
+    pub async fn test_state() -> Result<Self, ApiError> {
+        let database_url = format!(
+            "sqlite:file:krollect-test-{}?mode=memory&cache=shared",
+            uuid::Uuid::new_v4()
+        );
+        let db = Database::connect(&database_url).await?;
+        let asset_dir = tempfile::tempdir().map_err(|_| ApiError::Internal)?.keep();
+        let assets = assets::AssetStore::new(asset_dir).await?;
+        Ok(Self {
+            db,
+            assets,
+            auth: Arc::new(TokenSet::default()),
+        })
+    }
+}
+
+pub async fn run(settings: Settings) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("krollect=info")),
+        )
+        .init();
+    let state = AppState::from_settings(&settings).await?;
+    let router = api::router(state);
+    let listener = tokio::net::TcpListener::bind(settings.bind_addr).await?;
+    tracing::info!(address = %settings.bind_addr, "Krollect server listening");
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}

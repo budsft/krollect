@@ -57,6 +57,9 @@ The checked-in [OpenAPI document](openapi.json) is also served at
   remain useful when referenced bytes are temporarily unavailable.
 - Authenticated reads provide paginated game summaries and sessions, plus
   localized game progress and achievement metadata/status.
+- `POST /api/v1/games/summaries` returns up to 100 requested game summaries in
+  caller order, omitting unknown games. It is intended for bounded shelf views
+  that must avoid one request per game.
 
 Wire timestamps are RFC3339; numeric timestamp values, when accepted for
 repair tooling, are Unix milliseconds. Asset images are limited to 512 KiB;
@@ -85,4 +88,3 @@ cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test
 ```
-

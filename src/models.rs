@@ -9,6 +9,7 @@ use crate::error::ApiError;
 pub const MAX_PROGRESS_ITEMS: usize = 100;
 pub const MAX_CATALOG_ITEMS: usize = 10_000;
 pub const MAX_ASSET_HASHES: usize = 10_000;
+pub const MAX_GAME_SUMMARY_LOOKUPS: usize = 100;
 pub const MAX_ACHIEVEMENT_KEY_LEN: usize = 256;
 pub const MAX_STRING_LEN: usize = 8 * 1024;
 
@@ -261,11 +262,21 @@ pub struct CatalogResponse {
     pub missing_asset_hashes: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub struct GameRef {
     pub source: String,
     pub source_game_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GameSummaryLookupRequest {
+    pub games: Vec<GameRef>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GameSummaryLookupResponse {
+    pub games: Vec<GameSummary>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -295,6 +306,26 @@ pub struct GameSummary {
 pub struct GameListResponse {
     pub games: Vec<GameSummary>,
     pub next_cursor: Option<String>,
+}
+
+pub fn validate_game_summary_lookup(
+    request: &GameSummaryLookupRequest,
+) -> Result<Vec<GameRef>, ApiError> {
+    if request.games.len() > MAX_GAME_SUMMARY_LOOKUPS {
+        return Err(ApiError::bad_request(
+            "too_many_games",
+            format!("at most {MAX_GAME_SUMMARY_LOOKUPS} games may be requested"),
+        ));
+    }
+    let mut seen = HashSet::new();
+    let mut games = Vec::with_capacity(request.games.len());
+    for game in &request.games {
+        validate_game(&game.source, &game.source_game_id)?;
+        if seen.insert((game.source.as_str(), game.source_game_id.as_str())) {
+            games.push(game.clone());
+        }
+    }
+    Ok(games)
 }
 
 #[derive(Debug, Serialize)]

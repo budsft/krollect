@@ -52,6 +52,7 @@ fn checked_in_openapi_covers_the_versioned_contract() {
         "/api/v1/assets/missing",
         "/api/v1/assets/{sha256}",
         "/api/v1/games",
+        "/api/v1/games/summaries",
         "/api/v1/games/{source}/{sourceGameId}",
         "/api/v1/games/{source}/{sourceGameId}/progress",
         "/api/v1/games/{source}/{sourceGameId}/sessions",
@@ -65,6 +66,116 @@ fn checked_in_openapi_covers_the_versioned_contract() {
         document["components"]["schemas"]["AchievementStatus"]["properties"]["unlocked"]["type"],
         "boolean"
     );
+}
+
+#[tokio::test]
+async fn batch_game_summaries_are_authenticated_validated_and_ordered() {
+    let TestApp { router, _dir, .. } = app().await;
+    for (game, seconds) in [("480", 30), ("620", 45)] {
+        let payload = serde_json::json!({
+            "source": "steam",
+            "sourceGameId": game,
+            "sessions": [{
+                "sessionId": Uuid::new_v4(),
+                "durationSeconds": seconds,
+                "endedAt": "2026-09-19T00:00:00Z"
+            }],
+            "achievements": []
+        });
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sync/progress")
+                    .header("authorization", "Bearer ingest-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    let lookup = serde_json::json!({"games": [
+        {"source": "steam", "sourceGameId": "620"},
+        {"source": "steam", "sourceGameId": "999"},
+        {"source": "steam", "sourceGameId": "480"},
+        {"source": "steam", "sourceGameId": "620"}
+    ]});
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/games/summaries")
+                .header("authorization", "Bearer read-token")
+                .header("content-type", "application/json")
+                .body(Body::from(lookup.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let json = body_json(response).await;
+    assert_eq!(json["games"].as_array().unwrap().len(), 2);
+    assert_eq!(json["games"][0]["sourceGameId"], "620");
+    assert_eq!(json["games"][0]["totalPlaytimeSeconds"], 45);
+    assert_eq!(json["games"][1]["sourceGameId"], "480");
+    assert_eq!(json["games"][1]["totalPlaytimeSeconds"], 30);
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/games/summaries")
+                .header("authorization", "Bearer ingest-token")
+                .header("content-type", "application/json")
+                .body(Body::from(lookup.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let too_many = serde_json::json!({
+        "games": (1..=101).map(|id| serde_json::json!({
+            "source": "steam", "sourceGameId": id.to_string()
+        })).collect::<Vec<_>>()
+    });
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/games/summaries")
+                .header("authorization", "Bearer read-token")
+                .header("content-type", "application/json")
+                .body(Body::from(too_many.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let invalid = serde_json::json!({"games": [
+        {"source": "steam", "sourceGameId": "0480"}
+    ]});
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/games/summaries")
+                .header("authorization", "Bearer read-token")
+                .header("content-type", "application/json")
+                .body(Body::from(invalid.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

@@ -18,8 +18,9 @@ use crate::{
     auth::{Auth, Scope},
     error::ApiError,
     models::{
-        CatalogRequest, MAX_ASSET_HASHES, MissingAssetsRequest, ProgressRequest, validate_game,
-        validate_language, validate_sha256,
+        CatalogRequest, GameSummaryLookupRequest, MAX_ASSET_HASHES, MissingAssetsRequest,
+        ProgressRequest, validate_game, validate_game_summary_lookup, validate_language,
+        validate_sha256,
     },
 };
 
@@ -49,6 +50,10 @@ pub fn router(state: AppState) -> Router {
                 .layer(RequestBodyLimitLayer::new(MAX_ASSET_BYTES)),
         )
         .route("/api/v1/games", get(list_games))
+        .route(
+            "/api/v1/games/summaries",
+            post(game_summaries).layer(RequestBodyLimitLayer::new(64 * 1024)),
+        )
         .route("/api/v1/games/{source}/{source_game_id}", get(game_summary))
         .route(
             "/api/v1/games/{source}/{source_game_id}/progress",
@@ -295,6 +300,16 @@ async fn list_games(
             .list_games(query.limit, query.cursor.as_deref())
             .await?,
     ))
+}
+
+async fn game_summaries(
+    State(state): State<AppState>,
+    auth: Auth,
+    ApiJson(request): ApiJson<GameSummaryLookupRequest>,
+) -> Result<Json<crate::models::GameSummaryLookupResponse>, ApiError> {
+    auth.require(Scope::Read)?;
+    let games = validate_game_summary_lookup(&request)?;
+    Ok(Json(state.db.game_summaries(&games).await?))
 }
 
 async fn game_summary(

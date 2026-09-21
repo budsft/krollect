@@ -12,9 +12,10 @@ use crate::{
     error::ApiError,
     models::{
         AchievementCounts, AchievementView, CatalogRequest, CatalogResponse, GameListResponse,
-        GameProgressResponse, GameRef, GameSummary, MissingAssetsResponse, ProgressRequest,
-        ProgressResponse, SessionCounts, SessionListResponse, SessionView,
-        canonical_catalog_digest, validate_catalog, validate_progress,
+        GameProgressResponse, GameRef, GameSummary, GameSummaryLookupResponse,
+        MissingAssetsResponse, ProgressRequest, ProgressResponse, SessionCounts,
+        SessionListResponse, SessionView, canonical_catalog_digest, validate_catalog,
+        validate_progress,
     },
 };
 
@@ -613,6 +614,50 @@ impl Database {
             last_played_at: row.get("last_played"),
             achievement_count: row.get("achievement_count"),
             unlocked_achievement_count: row.get("unlocked_count"),
+        })
+    }
+
+    pub async fn game_summaries(
+        &self,
+        games: &[GameRef],
+    ) -> Result<GameSummaryLookupResponse, ApiError> {
+        if games.is_empty() {
+            return Ok(GameSummaryLookupResponse { games: Vec::new() });
+        }
+        let values = std::iter::repeat_n("(?, ?, ?)", games.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let query = format!(
+            "WITH requested(position, source, source_game_id) AS (VALUES {values})
+             SELECT r.position, g.source, g.source_game_id,
+                    COALESCE((SELECT SUM(duration_seconds) FROM sessions s WHERE s.game_id = g.id), 0) AS total_playtime,
+                    (SELECT MAX(ended_at) FROM sessions s WHERE s.game_id = g.id) AS last_played,
+                    (SELECT COUNT(DISTINCT d.api_name) FROM achievement_definitions d JOIN catalogs c ON c.id = d.catalog_id WHERE c.game_id = g.id) AS achievement_count,
+                    (SELECT COUNT(*) FROM unlocks u WHERE u.game_id = g.id) AS unlocked_count
+               FROM requested r JOIN games g
+                 ON g.source = r.source AND g.source_game_id = r.source_game_id
+              ORDER BY r.position"
+        );
+        let mut sql = sqlx::query(&query);
+        for (position, game) in games.iter().enumerate() {
+            sql = sql
+                .bind(position as i64)
+                .bind(&game.source)
+                .bind(&game.source_game_id);
+        }
+        let rows = sql.fetch_all(&self.pool).await?;
+        Ok(GameSummaryLookupResponse {
+            games: rows
+                .into_iter()
+                .map(|row| GameSummary {
+                    source: row.get("source"),
+                    source_game_id: row.get("source_game_id"),
+                    total_playtime_seconds: row.get("total_playtime"),
+                    last_played_at: row.get("last_played"),
+                    achievement_count: row.get("achievement_count"),
+                    unlocked_achievement_count: row.get("unlocked_count"),
+                })
+                .collect(),
         })
     }
 

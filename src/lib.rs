@@ -3,6 +3,7 @@ pub mod assets;
 pub mod auth;
 pub mod db;
 pub mod error;
+pub mod images;
 pub mod models;
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
@@ -19,6 +20,8 @@ pub struct Settings {
     pub ingest_token_sha256: Option<String>,
     pub read_token_sha256: Option<String>,
     pub admin_token_sha256: Option<String>,
+    /// Enable only after every Kronoir deployment uses the resolver endpoint.
+    pub migrate_legacy_achievement_assets: bool,
 }
 
 impl Default for Settings {
@@ -30,6 +33,7 @@ impl Default for Settings {
             ingest_token_sha256: None,
             read_token_sha256: None,
             admin_token_sha256: None,
+            migrate_legacy_achievement_assets: false,
         }
     }
 }
@@ -50,6 +54,11 @@ impl Settings {
             ingest_token_sha256: std::env::var("KROLLECT_INGEST_TOKEN_SHA256").ok(),
             read_token_sha256: std::env::var("KROLLECT_READ_TOKEN_SHA256").ok(),
             admin_token_sha256: std::env::var("KROLLECT_ADMIN_TOKEN_SHA256").ok(),
+            migrate_legacy_achievement_assets: std::env::var(
+                "KROLLECT_MIGRATE_LEGACY_ACHIEVEMENT_ASSETS",
+            )
+            .ok()
+            .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "TRUE")),
         })
     }
 }
@@ -59,12 +68,24 @@ pub struct AppState {
     pub db: Database,
     pub assets: assets::AssetStore,
     pub auth: Arc<TokenSet>,
+    pub image_resolver: images::ImageResolver,
 }
 
 impl AppState {
     pub async fn from_settings(settings: &Settings) -> Result<Self, ApiError> {
         let db = Database::connect(&settings.database_url).await?;
         let assets = assets::AssetStore::new(&settings.asset_dir).await?;
+        if settings.migrate_legacy_achievement_assets {
+            let migrated = db.migrate_recoverable_asset_references().await?;
+            let removed = assets.cleanup_orphans(&db).await?;
+            if migrated != 0 || removed != 0 {
+                tracing::info!(
+                    migrated,
+                    removed,
+                    "migrated legacy achievement image assets"
+                );
+            }
+        }
         let auth = TokenSet::from_env_values(
             settings.ingest_token_sha256.as_deref(),
             settings.read_token_sha256.as_deref(),
@@ -75,6 +96,7 @@ impl AppState {
             db,
             assets,
             auth: Arc::new(auth),
+            image_resolver: images::ImageResolver::new()?,
         })
     }
 
@@ -91,6 +113,7 @@ impl AppState {
             db,
             assets,
             auth: Arc::new(TokenSet::default()),
+            image_resolver: images::ImageResolver::new()?,
         })
     }
 }

@@ -29,6 +29,7 @@ async fn app() -> TestApp {
         ingest_token_sha256: Some(ingest),
         read_token_sha256: Some(read),
         admin_token_sha256: Some(admin),
+        migrate_legacy_achievement_assets: false,
     };
     let state = AppState::from_settings(&settings).await.unwrap();
     TestApp {
@@ -56,6 +57,8 @@ fn checked_in_openapi_covers_the_versioned_contract() {
         "/api/v1/games/{source}/{sourceGameId}",
         "/api/v1/games/{source}/{sourceGameId}/progress",
         "/api/v1/games/{source}/{sourceGameId}/sessions",
+        "/api/v1/games/{source}/{sourceGameId}/achievements",
+        "/api/v1/games/{source}/{sourceGameId}/achievement-image",
     ] {
         assert!(
             document["paths"].get(path).is_some(),
@@ -459,6 +462,88 @@ async fn catalog_negotiates_assets_and_asset_is_content_addressed() {
 }
 
 #[tokio::test]
+async fn legacy_asset_migration_retains_shared_bytes_until_the_last_reference_is_gone() {
+    let TestApp {
+        router,
+        state,
+        _dir,
+    } = app().await;
+    let image = b"\x89PNG\r\n\x1a\nshared-fixture";
+    let hash = hex::encode(Sha256::digest(image));
+    let image_url =
+        "https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/apps/480/winner.jpg";
+    for catalog in [
+        serde_json::json!({
+            "provider": "krotrek", "fetchedAt": "2026-09-19T00:00:00Z",
+            "completeness": "complete", "achievements": [{
+                "apiName": "RECOVERABLE", "unlockedAssetSha256": hash,
+                "unlockedAssetMimeType": "image/png", "unlockedAssetSourceUrl": image_url
+            }]
+        }),
+        serde_json::json!({
+            "provider": "local", "fetchedAt": "2026-09-19T00:00:00Z",
+            "completeness": "complete", "achievements": [{
+                "apiName": "LEGACY_ONLY", "unlockedAssetSha256": hash,
+                "unlockedAssetMimeType": "image/png"
+            }]
+        }),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/games/steam/480/catalogs/english")
+                    .header("authorization", "Bearer ingest-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(catalog.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/assets/{hash}"))
+                .header("authorization", "Bearer ingest-token")
+                .header("content-type", "image/png")
+                .body(Body::from(image.to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    assert_eq!(
+        state
+            .db
+            .migrate_recoverable_asset_references()
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(state.assets.cleanup_orphans(&state.db).await.unwrap(), 0);
+    assert!(state.assets.path_for(&hash).is_file());
+    let source = state
+        .db
+        .achievement_image_source("steam", "480", "english", "RECOVERABLE")
+        .await
+        .unwrap();
+    assert_eq!(source.identifier.as_deref(), Some("winner.jpg"));
+    assert!(source.asset_hash.is_none());
+
+    sqlx::query("DELETE FROM catalogs WHERE provider = 'local'")
+        .execute(&state.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(state.assets.cleanup_orphans(&state.db).await.unwrap(), 1);
+    assert!(!state.assets.path_for(&hash).exists());
+}
+
+#[tokio::test]
 async fn unknown_time_unlocks_and_provider_catalogs_are_merged() {
     let TestApp { router, _dir, .. } = app().await;
     let progress = serde_json::json!({
@@ -531,6 +616,111 @@ async fn unknown_time_unlocks_and_provider_catalogs_are_merged() {
     assert_eq!(achievements[2]["apiName"], "UNDEFINED");
     assert_eq!(achievements[2]["unlocked"], true);
     assert!(achievements[2]["unlockedAt"].is_null());
+}
+
+#[tokio::test]
+async fn url_only_catalogs_are_paginated_without_asset_uploads() {
+    let TestApp { router, _dir, .. } = app().await;
+    let image_url =
+        "https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/apps/480/winner.jpg";
+    let catalog = serde_json::json!({
+        "provider": "krotrek", "fetchedAt": "2026-09-21T00:00:00Z",
+        "completeness": "complete",
+        "achievements": [
+            {"apiName": "A", "displayName": "Alpha", "rarityPercent": 10,
+             "unlockedAssetSourceUrl": image_url, "unlockedAssetIdentifier": "winner.jpg"},
+            {"apiName": "B", "displayName": "Beta", "rarityPercent": 2,
+             "unlockedAssetSourceUrl": image_url, "unlockedAssetIdentifier": "winner.jpg"}
+        ]
+    });
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/games/steam/480/catalogs/english")
+                .header("authorization", "Bearer ingest-token")
+                .header("content-type", "application/json")
+                .body(Body::from(catalog.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        body_json(response).await["missingAssetHashes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let progress = serde_json::json!({
+        "source": "steam", "sourceGameId": "480", "sessions": [],
+        "achievements": [{"achievementKey": "A", "unlockedAt": "2026-09-21T01:00:00Z"}]
+    });
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sync/progress")
+                .header("authorization", "Bearer ingest-token")
+                .header("content-type", "application/json")
+                .body(Body::from(progress.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/games/steam/480/achievements?state=unlocked&limit=48")
+                .header("authorization", "Bearer read-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let json = body_json(response).await;
+    assert_eq!(json["achievements"][0]["apiName"], "A");
+    assert_eq!(json["achievements"][0]["imageAvailable"], true);
+    assert!(json["nextCursor"].is_null());
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/games/steam/480/achievements?state=locked&limit=48")
+                .header("authorization", "Bearer read-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let json = body_json(response).await;
+    assert_eq!(json["achievements"][0]["apiName"], "B");
+
+    let bad_catalog = serde_json::json!({
+        "provider": "krotrek", "fetchedAt": "2026-09-21T00:00:00Z",
+        "completeness": "complete",
+        "achievements": [{"apiName": "BAD", "unlockedAssetSourceUrl": "https://example.com/image.jpg"}]
+    });
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/games/steam/480/catalogs/english")
+                .header("authorization", "Bearer ingest-token")
+                .header("content-type", "application/json")
+                .body(Body::from(bad_catalog.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

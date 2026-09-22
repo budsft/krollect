@@ -18,9 +18,9 @@ use crate::{
     auth::{Auth, Scope},
     error::ApiError,
     models::{
-        CatalogRequest, GameSummaryLookupRequest, MAX_ASSET_HASHES, MissingAssetsRequest,
-        ProgressRequest, validate_game, validate_game_summary_lookup, validate_language,
-        validate_sha256,
+        AchievementState, CatalogRequest, GameSummaryLookupRequest, MAX_ASSET_HASHES,
+        MissingAssetsRequest, ProgressRequest, validate_achievement_key, validate_game,
+        validate_game_summary_lookup, validate_language, validate_sha256,
     },
 };
 
@@ -62,6 +62,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/games/{source}/{source_game_id}/sessions",
             get(game_sessions),
+        )
+        .route(
+            "/api/v1/games/{source}/{source_game_id}/achievements",
+            get(game_achievements),
+        )
+        .route(
+            "/api/v1/games/{source}/{source_game_id}/achievement-image",
+            get(achievement_image),
         )
         .with_state(state)
         .layer(
@@ -374,4 +382,99 @@ async fn game_sessions(
             )
             .await?,
     ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AchievementPageQuery {
+    #[serde(default = "default_language")]
+    language: String,
+    #[serde(default = "default_achievement_state")]
+    state: AchievementState,
+    #[serde(default = "default_achievement_limit")]
+    limit: usize,
+    cursor: Option<String>,
+}
+
+fn default_achievement_state() -> AchievementState {
+    AchievementState::Unlocked
+}
+
+fn default_achievement_limit() -> usize {
+    48
+}
+
+async fn game_achievements(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((source, source_game_id)): Path<(String, String)>,
+    Query(query): Query<AchievementPageQuery>,
+) -> Result<Json<crate::models::AchievementListResponse>, ApiError> {
+    auth.require(Scope::Read)?;
+    validate_game(&source, &source_game_id)?;
+    validate_language(&query.language)?;
+    if !(1..=100).contains(&query.limit) {
+        return Err(ApiError::bad_request(
+            "invalid_limit",
+            "limit must be between 1 and 100",
+        ));
+    }
+    Ok(Json(
+        state
+            .db
+            .achievement_page(
+                &source,
+                &source_game_id,
+                &query.language,
+                query.state,
+                query.limit,
+                query.cursor.as_deref(),
+            )
+            .await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AchievementImageQuery {
+    #[serde(default = "default_language")]
+    language: String,
+    achievement_key: String,
+}
+
+async fn achievement_image(
+    State(state): State<AppState>,
+    auth: Auth,
+    Path((source, source_game_id)): Path<(String, String)>,
+    Query(query): Query<AchievementImageQuery>,
+) -> Result<Response, ApiError> {
+    auth.require(Scope::Read)?;
+    validate_game(&source, &source_game_id)?;
+    validate_language(&query.language)?;
+    validate_achievement_key(&query.achievement_key)?;
+    let image = state
+        .image_resolver
+        .resolve(
+            &state.db,
+            &state.assets,
+            &source,
+            &source_game_id,
+            &query.language,
+            &query.achievement_key,
+        )
+        .await?;
+    let mut response = Response::new(Body::from(image.bytes));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(image.mime_type),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=86400"),
+    );
+    response.headers_mut().insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(response)
 }

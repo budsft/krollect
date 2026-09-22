@@ -35,6 +35,11 @@ variable accepts a comma-separated list of SHA-256 fingerprints. Tokens are
 never logged or stored in plaintext. The `KROLLECT_ADMIN_TOKEN_SHA256` scope
 is a superset of ingest and read.
 
+After every Kronoir instance has moved to the achievement-image resolver, set
+`KROLLECT_MIGRATE_LEGACY_ACHIEVEMENT_ASSETS=true` for one or more starts to
+derive identifiers from validated source URLs and remove only unreferenced
+legacy asset files. Leave it disabled during the Krollect-first rollout.
+
 ## API
 
 The checked-in [OpenAPI document](openapi.json) is also served at
@@ -57,6 +62,11 @@ The checked-in [OpenAPI document](openapi.json) is also served at
   remain useful when referenced bytes are temporarily unavailable.
 - Authenticated reads provide paginated game summaries and sessions, plus
   localized game progress and achievement metadata/status.
+- `GET /api/v1/games/{source}/{sourceGameId}/achievements` pages unlocked and
+  locked achievements independently with a bounded limit and opaque cursor.
+- `GET /api/v1/games/{source}/{sourceGameId}/achievement-image` streams a
+  validated image without storing it, rebuilding Steam CDN URLs and refreshing
+  provider metadata when a retained source stops working.
 - `POST /api/v1/games/summaries` returns up to 100 requested game summaries in
   caller order, omitting unknown games. It is intended for bounded shelf views
   that must avoid one request per game.

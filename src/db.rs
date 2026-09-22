@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{cmp::Ordering, collections::BTreeMap, time::Duration};
 
 use chrono::Utc;
 use sqlx::{
@@ -11,11 +11,12 @@ use uuid::Uuid;
 use crate::{
     error::ApiError,
     models::{
-        AchievementCounts, AchievementView, CatalogRequest, CatalogResponse, GameListResponse,
-        GameProgressResponse, GameRef, GameSummary, GameSummaryLookupResponse,
-        MissingAssetsResponse, ProgressRequest, ProgressResponse, SessionCounts,
-        SessionListResponse, SessionView, canonical_catalog_digest, validate_catalog,
-        validate_progress,
+        AchievementCounts, AchievementListResponse, AchievementState, AchievementView,
+        CatalogRequest, CatalogResponse, GameListResponse, GameProgressResponse, GameRef,
+        GameSummary, GameSummaryLookupResponse, MissingAssetsResponse, ProgressRequest,
+        ProgressResponse, SessionCounts, SessionListResponse, SessionView, asset_identifier,
+        canonical_catalog_digest, valid_steam_asset_url, validate_catalog, validate_progress,
+        validate_sha256,
     },
 };
 
@@ -23,6 +24,14 @@ use crate::{
 pub struct Database {
     pub pool: SqlitePool,
     pub writer: std::sync::Arc<Semaphore>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AchievementImageSource {
+    pub asset_hash: Option<String>,
+    pub source_url: Option<String>,
+    pub identifier: Option<String>,
+    pub refreshed_at: Option<i64>,
 }
 
 impl Database {
@@ -51,6 +60,111 @@ impl Database {
     pub async fn ping(&self) -> Result<(), ApiError> {
         sqlx::query("SELECT 1").execute(&self.pool).await?;
         Ok(())
+    }
+
+    /// Convert legacy hash-backed definitions when their retained Steam URL
+    /// is sufficient for independent recovery. Definitions without a usable
+    /// URL remain untouched so their stored bytes stay available.
+    pub async fn migrate_recoverable_asset_references(&self) -> Result<u64, ApiError> {
+        let _permit = self
+            .writer
+            .acquire()
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        let mut tx = self.pool.begin().await?;
+        let rows = sqlx::query(
+            "SELECT d.rowid AS definition_rowid, g.source_game_id, d.unlocked_asset_source_url
+               FROM achievement_definitions d
+               JOIN catalogs c ON c.id = d.catalog_id
+               JOIN games g ON g.id = c.game_id
+              WHERE d.unlocked_asset_source_url IS NOT NULL",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut migrated = 0;
+        for row in rows {
+            let rowid: i64 = row.get("definition_rowid");
+            let app_id: String = row.get("source_game_id");
+            let source_url: String = row.get("unlocked_asset_source_url");
+            if !valid_steam_asset_url(&source_url, &app_id) {
+                continue;
+            }
+            let Some(identifier) = asset_identifier(&source_url) else {
+                continue;
+            };
+            let result = sqlx::query(
+                "UPDATE achievement_definitions
+                    SET unlocked_asset_identifier = ?1,
+                        unlocked_asset_hash = NULL, unlocked_asset_mime_type = NULL,
+                        locked_asset_hash = NULL, locked_asset_mime_type = NULL
+                  WHERE rowid = ?2 AND (
+                        unlocked_asset_identifier IS NOT ?1
+                        OR unlocked_asset_hash IS NOT NULL
+                        OR locked_asset_hash IS NOT NULL
+                  )",
+            )
+            .bind(identifier)
+            .bind(rowid)
+            .execute(&mut *tx)
+            .await?;
+            migrated += result.rows_affected();
+        }
+        tx.commit().await?;
+        Ok(migrated)
+    }
+
+    pub async fn orphan_asset_hashes(&self) -> Result<Vec<String>, ApiError> {
+        let rows = sqlx::query(
+            "SELECT a.sha256 FROM assets a
+              WHERE NOT EXISTS (
+                    SELECT 1 FROM achievement_definitions d
+                     WHERE d.unlocked_asset_hash = a.sha256 OR d.locked_asset_hash = a.sha256
+              )
+              ORDER BY a.sha256",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|row| row.get("sha256")).collect())
+    }
+
+    pub async fn delete_orphan_asset_file(
+        &self,
+        hash: &str,
+        path: &std::path::Path,
+    ) -> Result<bool, ApiError> {
+        validate_sha256(hash)?;
+        let _permit = self
+            .writer
+            .acquire()
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        let mut tx = self.pool.begin().await?;
+        let references: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM achievement_definitions
+              WHERE unlocked_asset_hash = ?1 OR locked_asset_hash = ?1",
+        )
+        .bind(hash)
+        .fetch_one(&mut *tx)
+        .await?;
+        if references != 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(%error, hash, "could not remove orphaned asset bytes");
+                tx.rollback().await?;
+                return Ok(false);
+            }
+        }
+        sqlx::query("DELETE FROM assets WHERE sha256 = ?1")
+            .bind(hash)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn ingest_progress(
@@ -300,7 +414,8 @@ impl Database {
             let assets = definition.normalized_assets();
             let existing = sqlx::query(
                     "SELECT title, description, hidden, rarity, locked_asset_hash, locked_asset_mime_type,
-                        locked_asset_source_url, unlocked_asset_hash, unlocked_asset_mime_type, unlocked_asset_source_url
+                        locked_asset_source_url, unlocked_asset_hash, unlocked_asset_mime_type,
+                        unlocked_asset_source_url, unlocked_asset_identifier
                  FROM achievement_definitions WHERE catalog_id = ?1 AND api_name = ?2",
             )
             .bind(catalog_id)
@@ -320,6 +435,8 @@ impl Database {
                 let stored_unlocked_mime = row.get::<Option<String>, _>("unlocked_asset_mime_type");
                 let stored_unlocked_source_url =
                     row.get::<Option<String>, _>("unlocked_asset_source_url");
+                let stored_unlocked_identifier =
+                    row.get::<Option<String>, _>("unlocked_asset_identifier");
                 let title = if request.completeness.is_complete() || definition.title.is_some() {
                     definition.title.clone()
                 } else {
@@ -377,6 +494,12 @@ impl Database {
                     } else {
                         stored_unlocked_source_url
                     };
+                let unlocked_identifier =
+                    if request.completeness.is_complete() || assets.unlocked_identifier.is_some() {
+                        assets.unlocked_identifier.clone()
+                    } else {
+                        stored_unlocked_identifier
+                    };
                 let same = row.get::<Option<String>, _>("title") == title
                     && row.get::<Option<String>, _>("description") == description
                     && (row.get::<i64, _>("hidden") != 0) == hidden
@@ -387,16 +510,32 @@ impl Database {
                     && row.get::<Option<String>, _>("unlocked_asset_hash") == unlocked_hash
                     && row.get::<Option<String>, _>("unlocked_asset_mime_type") == unlocked_mime
                     && row.get::<Option<String>, _>("unlocked_asset_source_url")
-                        == unlocked_source_url;
+                        == unlocked_source_url
+                    && row.get::<Option<String>, _>("unlocked_asset_identifier")
+                        == unlocked_identifier;
                 if same {
+                    // A fresh catalog confirms that its URL/identifier is
+                    // still the provider's current source even when no
+                    // user-visible fields changed.
+                    sqlx::query(
+                        "UPDATE achievement_definitions
+                            SET image_source_refreshed_at = ?1
+                          WHERE catalog_id = ?2 AND api_name = ?3",
+                    )
+                    .bind(now)
+                    .bind(catalog_id)
+                    .bind(&definition.api_name)
+                    .execute(&mut *tx)
+                    .await?;
                     unchanged += 1;
                 } else {
                     sqlx::query(
                         "UPDATE achievement_definitions SET title = ?1, description = ?2, hidden = ?3,
                          rarity = ?4, locked_asset_hash = ?5, locked_asset_mime_type = ?6,
                          locked_asset_source_url = ?7, unlocked_asset_hash = ?8,
-                         unlocked_asset_mime_type = ?9, unlocked_asset_source_url = ?10
-                         WHERE catalog_id = ?11 AND api_name = ?12",
+                         unlocked_asset_mime_type = ?9, unlocked_asset_source_url = ?10,
+                         unlocked_asset_identifier = ?11, image_source_refreshed_at = ?12
+                         WHERE catalog_id = ?13 AND api_name = ?14",
                     )
                     .bind(&title)
                     .bind(&description)
@@ -408,6 +547,8 @@ impl Database {
                     .bind(&unlocked_hash)
                     .bind(&unlocked_mime)
                     .bind(&unlocked_source_url)
+                    .bind(&unlocked_identifier)
+                    .bind(now)
                     .bind(catalog_id)
                     .bind(&definition.api_name)
                     .execute(&mut *tx)
@@ -418,8 +559,9 @@ impl Database {
                 sqlx::query(
                     "INSERT INTO achievement_definitions(catalog_id, api_name, title, description, hidden,
                      rarity, locked_asset_hash, locked_asset_mime_type, locked_asset_source_url,
-                     unlocked_asset_hash, unlocked_asset_mime_type, unlocked_asset_source_url)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                     unlocked_asset_hash, unlocked_asset_mime_type, unlocked_asset_source_url,
+                     unlocked_asset_identifier, image_source_refreshed_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 )
                 .bind(catalog_id)
                 .bind(&definition.api_name)
@@ -433,6 +575,8 @@ impl Database {
                 .bind(&assets.unlocked_hash)
                 .bind(&assets.unlocked_mime)
                 .bind(&assets.unlocked_source_url)
+                .bind(&assets.unlocked_identifier)
+                .bind(now)
                 .execute(&mut *tx)
                 .await?;
                 inserted += 1;
@@ -693,7 +837,8 @@ impl Database {
             "SELECT d.api_name, d.title, d.description, d.hidden, d.rarity,
                     d.locked_asset_hash, d.locked_asset_mime_type, d.unlocked_asset_hash,
                     d.locked_asset_source_url, d.unlocked_asset_mime_type,
-                    d.unlocked_asset_source_url, u.game_id AS unlock_game_id, u.unlocked_at
+                    d.unlocked_asset_source_url, d.unlocked_asset_identifier,
+                    u.game_id AS unlock_game_id, u.unlocked_at
                FROM catalogs c JOIN achievement_definitions d ON d.catalog_id = c.id
                LEFT JOIN unlocks u ON u.game_id = c.game_id AND u.achievement_key = d.api_name
               WHERE c.game_id = ?1 AND c.language = ?2
@@ -732,6 +877,16 @@ impl Database {
                         unlocked_asset_hash: row.get("unlocked_asset_hash"),
                         unlocked_asset_mime_type: row.get("unlocked_asset_mime_type"),
                         unlocked_asset_source_url: row.get("unlocked_asset_source_url"),
+                        unlocked_asset_identifier: row.get("unlocked_asset_identifier"),
+                        image_available: row
+                            .get::<Option<String>, _>("unlocked_asset_hash")
+                            .is_some()
+                            || row
+                                .get::<Option<String>, _>("unlocked_asset_source_url")
+                                .is_some()
+                            || row
+                                .get::<Option<String>, _>("unlocked_asset_identifier")
+                                .is_some(),
                     });
                 }
                 std::collections::btree_map::Entry::Occupied(mut entry) => {
@@ -763,6 +918,20 @@ impl Database {
                         .unlocked_asset_source_url
                         .take()
                         .or_else(|| row.get("unlocked_asset_source_url"));
+                    value.unlocked_asset_identifier = value
+                        .unlocked_asset_identifier
+                        .take()
+                        .or_else(|| row.get("unlocked_asset_identifier"));
+                    value.image_available = value.image_available
+                        || row
+                            .get::<Option<String>, _>("unlocked_asset_hash")
+                            .is_some()
+                        || row
+                            .get::<Option<String>, _>("unlocked_asset_source_url")
+                            .is_some()
+                        || row
+                            .get::<Option<String>, _>("unlocked_asset_identifier")
+                            .is_some();
                     value.unlocked |= unlocked;
                     value.unlocked_at = match (value.unlocked_at, unlocked_at) {
                         (Some(existing), Some(candidate)) => Some(existing.min(candidate)),
@@ -804,6 +973,8 @@ impl Database {
                     unlocked_asset_hash: None,
                     unlocked_asset_mime_type: None,
                     unlocked_asset_source_url: None,
+                    unlocked_asset_identifier: None,
+                    image_available: false,
                 });
         }
         Ok(GameProgressResponse {
@@ -811,6 +982,132 @@ impl Database {
             sessions,
             achievements: achievements.into_values().collect(),
         })
+    }
+
+    pub async fn achievement_page(
+        &self,
+        source: &str,
+        source_game_id: &str,
+        language: &str,
+        state: AchievementState,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<AchievementListResponse, ApiError> {
+        let mut achievements = self
+            .game_progress(source, source_game_id, language)
+            .await?
+            .achievements
+            .into_iter()
+            .filter(|achievement| {
+                achievement.unlocked == matches!(state, AchievementState::Unlocked)
+            })
+            .collect::<Vec<_>>();
+        achievements.sort_by(|left, right| match state {
+            AchievementState::Unlocked => right
+                .unlocked_at
+                .unwrap_or(-1)
+                .cmp(&left.unlocked_at.unwrap_or(-1))
+                .then_with(|| left.api_name.cmp(&right.api_name)),
+            AchievementState::Locked => match (left.rarity, right.rarity) {
+                (Some(left_rarity), Some(right_rarity)) => left_rarity
+                    .partial_cmp(&right_rarity)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| left.api_name.cmp(&right.api_name)),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => left.api_name.cmp(&right.api_name),
+            },
+        });
+        let offset = match cursor {
+            None => 0,
+            Some(value) => value
+                .strip_prefix("a1-")
+                .and_then(|value| usize::from_str_radix(value, 16).ok())
+                .ok_or_else(|| ApiError::bad_request("invalid_cursor", "cursor is invalid"))?,
+        };
+        if offset > achievements.len() {
+            return Err(ApiError::bad_request("invalid_cursor", "cursor is invalid"));
+        }
+        let end = offset.saturating_add(limit).min(achievements.len());
+        let next_cursor = (end < achievements.len()).then(|| format!("a1-{end:x}"));
+        Ok(AchievementListResponse {
+            achievements: achievements[offset..end].to_vec(),
+            next_cursor,
+        })
+    }
+
+    pub async fn achievement_image_source(
+        &self,
+        source: &str,
+        source_game_id: &str,
+        language: &str,
+        achievement_key: &str,
+    ) -> Result<AchievementImageSource, ApiError> {
+        let row = sqlx::query(
+            "SELECT d.unlocked_asset_hash, d.unlocked_asset_source_url,
+                    d.unlocked_asset_identifier, d.image_source_refreshed_at
+               FROM games g JOIN catalogs c ON c.game_id = g.id
+               JOIN achievement_definitions d ON d.catalog_id = c.id
+              WHERE g.source = ?1 AND g.source_game_id = ?2 AND c.language = ?3
+                AND d.api_name = ?4
+              ORDER BY CASE c.provider
+                         WHEN 'official_steam' THEN 0 WHEN 'steam_hunters' THEN 1
+                         WHEN 'steam_community' THEN 2 WHEN 'local' THEN 3
+                         WHEN 'krotrek' THEN 4 ELSE 5 END,
+                       c.complete DESC, c.fetched_at DESC, c.id DESC
+              LIMIT 1",
+        )
+        .bind(source)
+        .bind(source_game_id)
+        .bind(language)
+        .bind(achievement_key)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| ApiError::not_found("achievement_not_found", "achievement was not found"))?;
+        Ok(AchievementImageSource {
+            asset_hash: row.get("unlocked_asset_hash"),
+            source_url: row.get("unlocked_asset_source_url"),
+            identifier: row.get("unlocked_asset_identifier"),
+            refreshed_at: row.get("image_source_refreshed_at"),
+        })
+    }
+
+    pub async fn refresh_achievement_image_sources(
+        &self,
+        source: &str,
+        source_game_id: &str,
+        language: &str,
+        values: &[(String, String, String)],
+    ) -> Result<(), ApiError> {
+        let _permit = self
+            .writer
+            .acquire()
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        let mut tx = self.pool.begin().await?;
+        let now = Utc::now().timestamp_millis();
+        for (api_name, identifier, source_url) in values {
+            sqlx::query(
+                "UPDATE achievement_definitions
+                    SET unlocked_asset_identifier = ?1, unlocked_asset_source_url = ?2,
+                        image_source_refreshed_at = ?3
+                  WHERE api_name = ?4 AND catalog_id IN (
+                        SELECT c.id FROM catalogs c JOIN games g ON g.id = c.game_id
+                         WHERE g.source = ?5 AND g.source_game_id = ?6 AND c.language = ?7
+                  )",
+            )
+            .bind(identifier)
+            .bind(source_url)
+            .bind(now)
+            .bind(api_name)
+            .bind(source)
+            .bind(source_game_id)
+            .bind(language)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn list_sessions(

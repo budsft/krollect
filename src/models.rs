@@ -2,6 +2,7 @@ use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use url::Url;
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -181,6 +182,12 @@ pub struct AchievementDefinitionInput {
         alias = "unlocked_asset_source_url"
     )]
     pub unlocked_asset_source_url: Option<String>,
+    #[serde(
+        default,
+        rename = "unlockedAssetIdentifier",
+        alias = "unlocked_asset_identifier"
+    )]
+    pub unlocked_asset_identifier: Option<String>,
     #[serde(default)]
     pub locked_asset: Option<AssetReference>,
     #[serde(default)]
@@ -227,6 +234,10 @@ impl AchievementDefinitionInput {
             .as_ref()
             .and_then(|asset| asset.source_url.clone())
             .or_else(|| self.unlocked_asset_source_url.clone());
+        let unlocked_identifier = self
+            .unlocked_asset_identifier
+            .clone()
+            .or_else(|| unlocked_source_url.as_deref().and_then(asset_identifier));
         NormalizedAssets {
             locked_hash,
             locked_mime,
@@ -234,6 +245,7 @@ impl AchievementDefinitionInput {
             unlocked_mime,
             locked_source_url,
             unlocked_source_url,
+            unlocked_identifier,
         }
     }
 }
@@ -246,6 +258,7 @@ pub struct NormalizedAssets {
     pub unlocked_mime: Option<String>,
     pub locked_source_url: Option<String>,
     pub unlocked_source_url: Option<String>,
+    pub unlocked_identifier: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -344,7 +357,7 @@ pub struct SessionListResponse {
     pub next_cursor: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AchievementView {
     pub api_name: String,
@@ -360,6 +373,22 @@ pub struct AchievementView {
     pub unlocked_asset_hash: Option<String>,
     pub unlocked_asset_mime_type: Option<String>,
     pub unlocked_asset_source_url: Option<String>,
+    pub unlocked_asset_identifier: Option<String>,
+    pub image_available: bool,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AchievementState {
+    Unlocked,
+    Locked,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AchievementListResponse {
+    pub achievements: Vec<AchievementView>,
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -460,17 +489,76 @@ pub fn validate_catalog(
             .into_iter()
             .flatten()
         {
-            if source_url.len() > 2048
-                || !(source_url.starts_with("https://") || source_url.starts_with("http://"))
-            {
+            if !valid_steam_asset_url(&source_url, source_game_id) {
                 return Err(ApiError::bad_request(
                     "invalid_asset_source_url",
-                    "asset sourceUrl must be an HTTP(S) URL",
+                    "asset sourceUrl must be an approved HTTPS Steam achievement image URL",
                 ));
             }
         }
+        if assets
+            .unlocked_identifier
+            .as_deref()
+            .is_some_and(|value| !valid_asset_identifier(value))
+        {
+            return Err(ApiError::bad_request(
+                "invalid_asset_identifier",
+                "unlockedAssetIdentifier is invalid",
+            ));
+        }
     }
     Ok(())
+}
+
+pub fn asset_identifier(source_url: &str) -> Option<String> {
+    let url = Url::parse(source_url).ok()?;
+    let value = url.path_segments()?.next_back()?;
+    valid_asset_identifier(value).then(|| value.to_owned())
+}
+
+pub fn valid_asset_identifier(value: &str) -> bool {
+    let Some((stem, extension)) = value.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && stem.len() <= 128
+        && stem
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        && matches!(
+            extension.to_ascii_lowercase().as_str(),
+            "jpg" | "jpeg" | "png"
+        )
+}
+
+pub fn valid_steam_asset_url(value: &str, app_id: &str) -> bool {
+    let Ok(url) = Url::parse(value) else {
+        return false;
+    };
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    let allowed_host = url.host_str().is_some_and(|host| {
+        matches!(
+            host.to_ascii_lowercase().as_str(),
+            "cdn.cloudflare.steamstatic.com"
+                | "steamcdn-a.akamaihd.net"
+                | "shared.akamai.steamstatic.com"
+        )
+    });
+    let segments = url
+        .path_segments()
+        .map(|segments| segments.collect::<Vec<_>>())
+        .unwrap_or_default();
+    allowed_host
+        && segments.len() == 6
+        && segments[..5] == ["steamcommunity", "public", "images", "apps", app_id]
+        && valid_asset_identifier(segments[5])
 }
 
 pub fn canonical_catalog_digest(request: &CatalogRequest) -> String {
@@ -493,6 +581,7 @@ pub fn canonical_catalog_digest(request: &CatalogRequest) -> String {
             assets.unlocked_hash.as_deref().unwrap_or_default(),
             assets.unlocked_mime.as_deref().unwrap_or_default(),
             assets.unlocked_source_url.as_deref().unwrap_or_default(),
+            assets.unlocked_identifier.as_deref().unwrap_or_default(),
         ] {
             hasher.update(field.as_bytes());
             hasher.update([0]);

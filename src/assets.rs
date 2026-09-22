@@ -165,6 +165,23 @@ impl AssetStore {
         }
         Ok((mime_type, bytes))
     }
+
+    /// Retry-safe cleanup for legacy bytes whose final catalog reference was
+    /// removed. The database rechecks references while holding its writer
+    /// permit immediately before deleting each file.
+    pub async fn cleanup_orphans(&self, database: &Database) -> Result<u64, ApiError> {
+        let hashes = database.orphan_asset_hashes().await?;
+        let mut removed = 0;
+        for hash in hashes {
+            if database
+                .delete_orphan_asset_file(&hash, &self.path_for(&hash))
+                .await?
+            {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
 }
 
 async fn sync_directory(path: PathBuf) -> Result<(), ApiError> {

@@ -79,8 +79,42 @@ progress bodies are limited to 256 KiB and catalog bodies to 4 MiB.
 
 The container and systemd examples are in `Dockerfile`, `compose.yaml`, and
 `deploy/krollect.service`. Keep the database and asset directory on persistent
-storage. The SQLite WAL files are part of the live database and must be backed
-up consistently:
+storage.
+
+### Docker Compose and GHCR
+
+Compose uses `ghcr.io/budsft/krollect:latest`. The **Publish Docker image**
+GitHub Actions workflow publishes a Linux AMD64 image on every push to `main`
+and can also be run manually from the repository's **Actions** tab on `main`.
+It publishes `latest` and `sha-<full-commit-SHA>` tags, using the automatic
+`GITHUB_TOKEN` with `packages: write`; no additional registry secret is needed.
+The workflow must be pushed to `main` and complete successfully before the
+first image is available.
+
+Copy `.env.example` to `.env`, set the ingest and read token fingerprints,
+then start or update the service:
+
+```sh
+docker compose pull
+docker compose up -d
+```
+
+Set `KROLLECT_IMAGE=ghcr.io/budsft/krollect:sha-<full-commit-SHA>` in `.env`
+to pin a published build. If publishing reports a package permission error
+for an existing package, open its **Package settings** and under
+**Manage Actions access** add `budsft/krollect` with the **Write** role.
+
+To build and run the current checkout locally:
+
+```sh
+docker build -t krollect:local .
+KROLLECT_IMAGE=krollect:local docker compose up -d --pull never
+```
+
+### Backups
+
+The SQLite WAL files are part of the live database and must be backed up
+consistently:
 
 ```sh
 sqlite3 ./data/krollect.db '.backup ./data/krollect.backup.db'

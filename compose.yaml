@@ -1,6 +1,6 @@
 services:
   krollect:
-    build: .
+    image: ${KROLLECT_IMAGE:-ghcr.io/budsft/krollect:latest}
     restart: unless-stopped
     environment:
       RUST_LOG: ${RUST_LOG:-krollect=info}

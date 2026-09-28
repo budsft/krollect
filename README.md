@@ -164,3 +164,7 @@ cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test
 ```
+
+## License
+
+Krollect is licensed under the [MIT License](LICENSE).

@@ -91,6 +91,72 @@ of both the database and asset directory. Asset files are content-addressed;
 copying the database without the asset directory is a valid partial restore but
 will make missing-image negotiation report those hashes again.
 
+## Live logs and troubleshooting
+
+Krollect writes timestamped, plain-text events to stdout. Every non-health
+request produces a completion event with an internal request ID, HTTP method,
+matched route template, response status, and elapsed milliseconds. Duration
+measures response readiness, including concurrency waiting, rather than the
+client finishing its download. Operation summaries report progress/catalog
+changes and asset upload/reconciliation counts. Requests that change nothing
+still show their unchanged counts, making repeated client uploads visible.
+Client errors are warnings and server errors are errors; structured API errors
+also include their stable error code. Successful health checks appear only in
+debug logging.
+
+```sh
+# Use the actual container name shown by docker ps.
+docker logs --follow --tail 100 CONTAINER
+docker compose logs --follow --tail 100 krollect
+# Limit a historical investigation to a recent window.
+docker compose logs --since 10m --tail 500 krollect
+```
+
+The default filter is `RUST_LOG=krollect=info`. Set `RUST_LOG=krollect=debug`
+in the Compose environment file and recreate Krollect to see request starts,
+database writer waits, image provider attempts and failure reasons, fallback
+selection, and refresh skips caused by fresh metadata or failure backoff.
+Use `RUST_LOG=krollect=warn` to reduce output after an investigation. Restore
+`krollect=info` and recreate the container when finished. Avoid a global
+`RUST_LOG=debug` or `trace`: dependency logs can be noisy and are outside
+Krollect's redaction guarantees.
+
+Compose gives an exported `RUST_LOG` in its launch environment precedence over
+`.env` settings and defaults. An inherited `RUST_LOG=warn` hides startup,
+successful requests, and operation summaries. To explicitly enable activity
+logs, use `RUST_LOG=krollect=info docker compose up -d --force-recreate --no-deps krollect`.
+
+Tokens, token fingerprints, bodies, query strings, raw URLs, request/response
+headers, and SQL statements are excluded from Krollect events. Client-provided
+string fields are escaped so they cannot inject extra log lines. Background
+image refreshes retain the originating request ID and indicate
+`background=true`; they can complete after the HTTP response. Startup and
+shutdown stages are logged, including graceful Docker `SIGTERM` handling.
+There is no periodic heartbeat or general function-call tracing. A loop is
+visible when it repeats an instrumented operation; arbitrary CPU loops still
+require a profiler. Logs are diagnostic records, not a durable audit trail.
+
+### Docker retention and SSD writes
+
+The repository Compose example uses Docker's `local` driver with three 10 MB
+files, compression enabled, and a 1 MB non-blocking buffer. This keeps about
+30 MB of history before compression and prevents slow log storage from
+applying ordinary logging backpressure to the application. Docker can drop
+events when its buffer fills. Memory for this buffer belongs to Docker, not
+Krollect. Krollect keeps its existing synchronous stdout writer and adds no
+logging database, application log files, per-event `fsync`, or logging thread.
+
+Rotation limits retained disk space, **not cumulative SSD writes**. More
+traffic, repeated errors, or continuous debug mode produce more writes.
+There is intentionally no application sampling or rate limiting. For scale,
+1 KB of logs per request produces about 86 MB/day at one request/second or
+864 MB/day at ten. Compression can reduce physical storage, while filesystem
+and device write amplification can increase actual writes. See
+[Docker delivery modes](https://docs.docker.com/engine/logging/configure/) and
+[local-driver rotation](https://docs.docker.com/engine/logging/drivers/local/).
+Measured release-build results and their limitations are in
+[the logging performance report](docs/logging-performance.md).
+
 ## Checks
 
 ```sh

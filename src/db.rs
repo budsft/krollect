@@ -62,15 +62,26 @@ impl Database {
         Ok(())
     }
 
-    /// Convert legacy hash-backed definitions when their retained Steam URL
-    /// is sufficient for independent recovery. Definitions without a usable
-    /// URL remain untouched so their stored bytes stay available.
-    pub async fn migrate_recoverable_asset_references(&self) -> Result<u64, ApiError> {
-        let _permit = self
+    async fn acquire_writer(&self) -> Result<tokio::sync::SemaphorePermit<'_>, ApiError> {
+        let started = std::time::Instant::now();
+        tracing::debug!("waiting for database writer");
+        let permit = self
             .writer
             .acquire()
             .await
             .map_err(|_| ApiError::Internal)?;
+        tracing::debug!(
+            wait_ms = started.elapsed().as_secs_f64() * 1000.0,
+            "database writer acquired"
+        );
+        Ok(permit)
+    }
+
+    /// Convert legacy hash-backed definitions when their retained Steam URL
+    /// is sufficient for independent recovery. Definitions without a usable
+    /// URL remain untouched so their stored bytes stay available.
+    pub async fn migrate_recoverable_asset_references(&self) -> Result<u64, ApiError> {
+        let _permit = self.acquire_writer().await?;
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query(
             "SELECT d.rowid AS definition_rowid, g.source_game_id, d.unlocked_asset_source_url
@@ -133,11 +144,7 @@ impl Database {
         path: &std::path::Path,
     ) -> Result<bool, ApiError> {
         validate_sha256(hash)?;
-        let _permit = self
-            .writer
-            .acquire()
-            .await
-            .map_err(|_| ApiError::Internal)?;
+        let _permit = self.acquire_writer().await?;
         let mut tx = self.pool.begin().await?;
         let references: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM achievement_definitions
@@ -154,7 +161,7 @@ impl Database {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                tracing::warn!(%error, hash, "could not remove orphaned asset bytes");
+                tracing::warn!(?error, hash, "could not remove orphaned asset bytes");
                 tx.rollback().await?;
                 return Ok(false);
             }
@@ -172,11 +179,7 @@ impl Database {
         request: &ProgressRequest,
     ) -> Result<ProgressResponse, ApiError> {
         validate_progress(request)?;
-        let _permit = self
-            .writer
-            .acquire()
-            .await
-            .map_err(|_| ApiError::Internal)?;
+        let _permit = self.acquire_writer().await?;
         let mut tx = self.pool.begin().await?;
         let now = Utc::now().timestamp_millis();
         let mut sessions_inserted = 0;
@@ -316,11 +319,7 @@ impl Database {
         request: &CatalogRequest,
     ) -> Result<CatalogResponse, ApiError> {
         validate_catalog(source, source_game_id, language, request)?;
-        let _permit = self
-            .writer
-            .acquire()
-            .await
-            .map_err(|_| ApiError::Internal)?;
+        let _permit = self.acquire_writer().await?;
         let now = Utc::now().timestamp_millis();
         let mut tx = self.pool.begin().await?;
         let game_id = ensure_game(&mut tx, source, source_game_id, now).await?;
@@ -651,11 +650,7 @@ impl Database {
         mime_type: &str,
         byte_len: i64,
     ) -> Result<(), ApiError> {
-        let _permit = self
-            .writer
-            .acquire()
-            .await
-            .map_err(|_| ApiError::Internal)?;
+        let _permit = self.acquire_writer().await?;
         let result = sqlx::query(
             "INSERT INTO assets(sha256, mime_type, byte_len, created_at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(sha256) DO UPDATE SET
@@ -1079,11 +1074,7 @@ impl Database {
         language: &str,
         values: &[(String, String, String)],
     ) -> Result<(), ApiError> {
-        let _permit = self
-            .writer
-            .acquire()
-            .await
-            .map_err(|_| ApiError::Internal)?;
+        let _permit = self.acquire_writer().await?;
         let mut tx = self.pool.begin().await?;
         let now = Utc::now().timestamp_millis();
         for (api_name, identifier, source_url) in values {

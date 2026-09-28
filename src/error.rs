@@ -6,6 +6,9 @@ use axum::{
 };
 use serde::Serialize;
 
+#[derive(Clone, Copy)]
+pub(crate) struct ErrorCode(pub &'static str);
+
 #[derive(Debug, Serialize)]
 pub struct ErrorResponse {
     pub error: ErrorBody,
@@ -71,7 +74,7 @@ impl From<sqlx::Error> for ApiError {
         {
             Self::Busy
         } else {
-            tracing::error!(error = %value, "database operation failed");
+            tracing::error!(error = ?value, "database operation failed");
             Self::Internal
         }
     }
@@ -79,7 +82,7 @@ impl From<sqlx::Error> for ApiError {
 
 impl From<sqlx::migrate::MigrateError> for ApiError {
     fn from(value: sqlx::migrate::MigrateError) -> Self {
-        tracing::error!(error = %value, "database migration failed");
+        tracing::error!(error = ?value, "database migration failed");
         Self::Internal
     }
 }
@@ -134,6 +137,7 @@ impl IntoResponse for ApiError {
             }),
         )
             .into_response();
+        response.extensions_mut().insert(ErrorCode(code));
         if let Some(retry_after) = retry_after {
             response
                 .headers_mut()

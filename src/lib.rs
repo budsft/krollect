@@ -5,6 +5,7 @@ pub mod db;
 pub mod error;
 pub mod images;
 pub mod models;
+pub mod observability;
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
@@ -73,7 +74,9 @@ pub struct AppState {
 
 impl AppState {
     pub async fn from_settings(settings: &Settings) -> Result<Self, ApiError> {
+        tracing::info!("initializing database and running migrations");
         let db = Database::connect(&settings.database_url).await?;
+        tracing::info!("database ready; initializing asset store");
         let assets = assets::AssetStore::new(&settings.asset_dir).await?;
         if settings.migrate_legacy_achievement_assets {
             let migrated = db.migrate_recoverable_asset_references().await?;
@@ -86,6 +89,7 @@ impl AppState {
                 );
             }
         }
+        tracing::info!("asset store ready; initializing authentication and image resolver");
         let auth = TokenSet::from_env_values(
             settings.ingest_token_sha256.as_deref(),
             settings.read_token_sha256.as_deref(),
@@ -120,21 +124,54 @@ impl AppState {
 
 pub async fn run(settings: Settings) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing_subscriber::fmt()
+        .with_ansi(false)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("krollect=info")),
         )
         .init();
-    let state = AppState::from_settings(&settings).await?;
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        "Krollect server starting"
+    );
+    let state = AppState::from_settings(&settings).await.map_err(|error| {
+        tracing::error!(error = ?error, "server initialization failed");
+        error
+    })?;
     let router = api::router(state);
-    let listener = tokio::net::TcpListener::bind(settings.bind_addr).await?;
+    let listener = tokio::net::TcpListener::bind(settings.bind_addr).await.map_err(|error| {
+        tracing::error!(address = %settings.bind_addr, error = ?error, "could not bind server listener");
+        error
+    })?;
     tracing::info!(address = %settings.bind_addr, "Krollect server listening");
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
-        .await?;
+        .await
+        .map_err(|error| {
+            tracing::error!(error = ?error, "server failed");
+            error
+        })?;
+    tracing::info!("Krollect server shutdown complete");
     Ok(())
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("could not install Ctrl-C handler");
+        "SIGINT"
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("could not install SIGTERM handler")
+            .recv()
+            .await;
+        "SIGTERM"
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<&str>();
+    let signal = tokio::select! { signal = ctrl_c => signal, signal = terminate => signal };
+    tracing::info!(signal, "Krollect server shutdown requested");
 }

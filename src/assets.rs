@@ -21,7 +21,7 @@ impl AssetStore {
     pub async fn new(root: impl Into<PathBuf>) -> Result<Self, ApiError> {
         let root = root.into();
         tokio::fs::create_dir_all(&root).await.map_err(|error| {
-            tracing::error!(error = %error, "could not create asset directory");
+            tracing::error!(error = ?error, "could not create asset directory");
             ApiError::Internal
         })?;
         Ok(Self { root })
@@ -75,7 +75,7 @@ impl AssetStore {
         let final_path = self.path_for(hash);
         let parent = final_path.parent().ok_or(ApiError::Internal)?;
         tokio::fs::create_dir_all(parent).await.map_err(|error| {
-            tracing::error!(error = %error, "could not create asset shard directory");
+            tracing::error!(error = ?error, "could not create asset shard directory");
             ApiError::Internal
         })?;
         let should_publish = match tokio::fs::read(&final_path).await {
@@ -87,7 +87,7 @@ impl AssetStore {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
             Err(error) => {
-                tracing::error!(error = %error, path = %final_path.display(), "could not inspect existing asset");
+                tracing::error!(error = ?error, path = ?final_path, "could not inspect existing asset");
                 return Err(ApiError::Internal);
             }
         };
@@ -109,7 +109,7 @@ impl AssetStore {
                     }
                     Err(_error) if self.is_available(database, hash).await => Ok(()),
                     Err(error) => {
-                        tracing::error!(error = %error, "could not publish asset");
+                        tracing::error!(error = ?error, "could not publish asset");
                         Err(ApiError::Internal)
                     }
                 }
@@ -131,6 +131,13 @@ impl AssetStore {
             }
             return Err(error);
         }
+        tracing::info!(
+            hash,
+            mime_type,
+            bytes = bytes.len(),
+            published,
+            "asset uploaded"
+        );
         Ok(())
     }
 
@@ -149,7 +156,7 @@ impl AssetStore {
             if error.kind() == std::io::ErrorKind::NotFound {
                 ApiError::not_found("asset_not_found", "asset bytes are not available")
             } else {
-                tracing::error!(error = %error, "could not read asset");
+                tracing::error!(error = ?error, "could not read asset");
                 ApiError::Internal
             }
         })?;
@@ -188,11 +195,11 @@ async fn sync_directory(path: PathBuf) -> Result<(), ApiError> {
     tokio::task::spawn_blocking(move || std::fs::File::open(path)?.sync_all())
         .await
         .map_err(|error| {
-            tracing::error!(error = %error, "asset directory sync task failed");
+            tracing::error!(error = ?error, "asset directory sync task failed");
             ApiError::Internal
         })?
         .map_err(|error| {
-            tracing::error!(error = %error, "could not sync asset directory");
+            tracing::error!(error = ?error, "could not sync asset directory");
             ApiError::Internal
         })
 }

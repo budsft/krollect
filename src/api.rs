@@ -10,7 +10,7 @@ use axum::{
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tower::{ServiceBuilder, limit::ConcurrencyLimitLayer};
-use tower_http::{limit::RequestBodyLimitLayer, trace::TraceLayer};
+use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::{
     AppState,
@@ -74,10 +74,12 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
         .layer(
             ServiceBuilder::new()
-                .layer(TraceLayer::new_for_http())
                 .layer(ConcurrencyLimitLayer::new(256))
                 .layer(axum::middleware::from_fn(request_timeout)),
         )
+        // Keep a Router layer boundary here: FromFn otherwise forwards readiness
+        // to the limiter before entering the logger, hiding the permit wait.
+        .layer(axum::middleware::from_fn(crate::observability::log_request))
         .layer(DefaultBodyLimit::disable())
 }
 
@@ -124,7 +126,7 @@ async fn ready(State(state): State<AppState>) -> Result<Json<HealthResponse>, Ap
     tokio::fs::metadata(state.assets.root())
         .await
         .map_err(|error| {
-            tracing::error!(error = %error, "asset directory is not ready");
+            tracing::error!(error = ?error, "asset directory is not ready");
             ApiError::Internal
         })?;
     Ok(Json(HealthResponse {
@@ -158,7 +160,14 @@ async fn sync_progress(
     ApiJson(request): ApiJson<ProgressRequest>,
 ) -> Result<Json<crate::models::ProgressResponse>, ApiError> {
     auth.require(Scope::Ingest)?;
-    Ok(Json(state.db.ingest_progress(&request).await?))
+    let response = state.db.ingest_progress(&request).await?;
+    tracing::info!(source = ?request.source, game_id = ?request.source_game_id,
+        sessions_inserted = response.sessions.inserted,
+        sessions_unchanged = response.sessions.unchanged,
+        achievements_inserted = response.achievements.inserted,
+        achievements_updated = response.achievements.updated,
+        achievements_unchanged = response.achievements.unchanged, "progress ingested");
+    Ok(Json(response))
 }
 
 async fn upload_catalog(
@@ -183,6 +192,10 @@ async fn upload_catalog(
         }
     }
     response.missing_asset_hashes = missing;
+    tracing::info!(source = ?source, game_id = ?source_game_id, language = ?language,
+        provider = ?request.provider, revision = response.revision,
+        inserted = response.inserted, updated = response.updated, unchanged = response.unchanged,
+        missing = response.missing_asset_hashes.len(), "catalog ingested");
     Ok(Json(response))
 }
 
@@ -201,6 +214,7 @@ async fn missing_assets(
     for hash in &request.hashes {
         validate_sha256(hash)?;
     }
+    let checked = request.hashes.len();
     let database_missing = state.db.missing_assets(&request.hashes).await?.missing;
     let mut missing = Vec::new();
     for hash in request.hashes {
@@ -208,6 +222,7 @@ async fn missing_assets(
             missing.push(hash);
         }
     }
+    tracing::info!(checked, missing = missing.len(), "assets reconciled");
     Ok(Json(crate::models::MissingAssetsResponse { missing }))
 }
 

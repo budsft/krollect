@@ -18,9 +18,10 @@
 - PR descriptions must cover implementation, checks, manual verification, risks, known limitations, and preserved user edits.
 - Never merge without explicit approval. When asked to merge, leave a concise findings comment and clean up the local and remote feature branch afterward.
 
+
 ## Model delegation
 
-The primary agent should normally use GPT-5.6 Sol for planning,
+The primary agent should normally use GPT-6 Sol for planning,
 coordination, and final review.
 
 ### Astra
@@ -48,7 +49,7 @@ The parent Sol agent owns the final decision.
 
 ### Luna
 
-Prefer GPT-5.6 Luna Max for:
+Prefer GPT-6 Luna Max for:
 
 - implementation from an established plan
 - repetitive edits

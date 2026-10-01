@@ -43,6 +43,36 @@ async fn body_json(response: axum::response::Response) -> serde_json::Value {
     serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
 }
 
+#[tokio::test]
+async fn readiness_checks_database_and_asset_storage_without_authentication() {
+    let app = app().await;
+    let request = || {
+        Request::builder()
+            .uri("/health/ready")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = app.router.clone().oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(response).await,
+        serde_json::json!({"status": "ok", "database": "ok", "assets": "ok"})
+    );
+
+    tokio::fs::remove_dir(app.state.assets.root()).await.unwrap();
+    let response = app.router.clone().oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    tokio::fs::create_dir(app.state.assets.root()).await.unwrap();
+    assert_eq!(
+        app.router.clone().oneshot(request()).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    app.state.db.pool.close().await;
+    let response = app.router.oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
 #[test]
 fn checked_in_openapi_covers_the_versioned_contract() {
     let document: serde_json::Value =

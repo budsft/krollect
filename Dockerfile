@@ -18,4 +18,6 @@ ENV KROLLECT_BIND_ADDR=0.0.0.0:8787 \
     KROLLECT_DATABASE_URL=sqlite:///var/lib/krollect/data/krollect.db \
     KROLLECT_ASSET_DIR=/var/lib/krollect/data/assets
 EXPOSE 8787
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
+    CMD ["/usr/local/bin/krollect", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/krollect"]

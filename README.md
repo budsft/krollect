@@ -85,9 +85,12 @@ storage.
 
 Compose uses `ghcr.io/budsft/krollect:latest`. The **Publish Docker image**
 GitHub Actions workflow publishes a Linux AMD64 image on every push to `main`
-and can also be run manually from the repository's **Actions** tab on `main`.
-It publishes `latest` and `sha-<full-commit-SHA>` tags, using the automatic
-`GITHUB_TOKEN` with `packages: write`; no additional registry secret is needed.
+and on version tags such as `v0.1.4`. It can also be run manually from the
+repository's **Actions** tab on `main`. Main publishes `latest` and
+`sha-<full-commit-SHA>` tags; version tags publish `v0.1.4`, `0.1.4`, and the
+commit-SHA tag without changing `latest`. Release tags must match the version
+in `Cargo.toml`. The workflow uses the automatic `GITHUB_TOKEN` with
+`packages: write`; no additional registry secret is needed.
 The workflow must be pushed to `main` and complete successfully before the
 first image is available.
 
@@ -99,9 +102,10 @@ docker compose pull
 docker compose up -d
 ```
 
-Set `KROLLECT_IMAGE=ghcr.io/budsft/krollect:sha-<full-commit-SHA>` in `.env`
-to pin a published build. If publishing reports a package permission error
-for an existing package, open its **Package settings** and under
+Set `KROLLECT_IMAGE=ghcr.io/budsft/krollect:0.1.4` or
+`KROLLECT_IMAGE=ghcr.io/budsft/krollect:sha-<full-commit-SHA>` in `.env`
+to pin a published release or build. If publishing reports a package
+permission error for an existing package, open its **Package settings** and under
 **Manage Actions access** add `budsft/krollect` with the **Write** role.
 
 To build and run the current checkout locally:
@@ -109,6 +113,39 @@ To build and run the current checkout locally:
 ```sh
 docker build -t krollect:local .
 KROLLECT_IMAGE=krollect:local docker compose up -d --pull never
+```
+
+### Container health
+
+The image includes a readiness check, inherited by Compose, that runs
+`krollect healthcheck` every 30 seconds. Docker allows 10 seconds per check,
+a 30-second startup grace period, and three consecutive failures before
+marking the container unhealthy. The command probes `/health/ready` with an
+8-second HTTP timeout, using the configured `KROLLECT_BIND_ADDR` and replacing
+wildcard addresses with IPv4 or IPv6 loopback. It requires no bearer token,
+ignores HTTP proxy settings, and does not follow redirects. It exits with
+code 0 only for HTTP 200, or code 1 with a short diagnostic on failure.
+
+Inspect status and recent probe results with:
+
+```sh
+docker compose ps
+docker inspect --format '{{json .State.Health}}' "$(docker compose ps -q krollect)"
+docker compose exec krollect /usr/local/bin/krollect healthcheck
+```
+
+Readiness checks SQLite connectivity and asset-directory metadata; it does
+not verify write access or free disk space. Probes share the server's request
+limits, so sustained overload can also make the container unhealthy.
+Successful checks stay quiet at INFO logging. The `unless-stopped` restart
+policy does not restart a container solely because it becomes unhealthy.
+
+Once an updated image is published, pull it and recreate the container to
+enable the check on an existing deployment:
+
+```sh
+docker compose pull
+docker compose up -d --force-recreate krollect
 ```
 
 ### Backups

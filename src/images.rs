@@ -604,9 +604,7 @@ fn last_checked(stored: &AchievementImageSource) -> Option<i64> {
 }
 
 fn checked_within(checked_at: Option<i64>, window_millis: i64) -> bool {
-    let cutoff = chrono::Utc::now()
-        .timestamp_millis()
-        .saturating_sub(window_millis);
+    let cutoff = crate::models::unix_millis_now().saturating_sub(window_millis);
     checked_at.is_some_and(|value| value > cutoff)
 }
 

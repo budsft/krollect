@@ -1,6 +1,5 @@
 use std::{cmp::Ordering, collections::BTreeMap, time::Duration};
 
-use chrono::Utc;
 use sqlx::{
     Row, Sqlite, SqlitePool, Transaction,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous},
@@ -14,8 +13,8 @@ use crate::{
         AchievementCounts, AchievementListResponse, AchievementState, AchievementView,
         CatalogRequest, CatalogResponse, GameListResponse, GameProgressResponse, GameRef,
         GameSummary, GameSummaryLookupResponse, ProgressRequest, ProgressResponse, SessionCounts,
-        SessionListResponse, SessionView, asset_identifier, canonical_catalog_digest,
-        valid_steam_asset_url, validate_catalog, validate_progress, validate_sha256,
+        SessionListResponse, SessionView, canonical_catalog_digest, validate_catalog,
+        validate_progress,
     },
 };
 
@@ -94,103 +93,6 @@ impl Database {
         Ok(permit)
     }
 
-    /// Convert legacy hash-backed definitions when their retained Steam URL
-    /// is sufficient for independent recovery. Definitions without a usable
-    /// URL remain untouched so their stored bytes stay available.
-    pub async fn migrate_recoverable_asset_references(&self) -> Result<u64, ApiError> {
-        let _permit = self.acquire_writer().await?;
-        let mut tx = self.pool.begin().await?;
-        let rows = sqlx::query(
-            "SELECT d.rowid AS definition_rowid, g.source_game_id, d.unlocked_asset_source_url
-               FROM achievement_definitions d
-               JOIN catalogs c ON c.id = d.catalog_id
-               JOIN games g ON g.id = c.game_id
-              WHERE d.unlocked_asset_source_url IS NOT NULL",
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-        let mut migrated = 0;
-        for row in rows {
-            let rowid: i64 = row.get("definition_rowid");
-            let app_id: String = row.get("source_game_id");
-            let source_url: String = row.get("unlocked_asset_source_url");
-            if !valid_steam_asset_url(&source_url, &app_id) {
-                continue;
-            }
-            let Some(identifier) = asset_identifier(&source_url) else {
-                continue;
-            };
-            let result = sqlx::query(
-                "UPDATE achievement_definitions
-                    SET unlocked_asset_identifier = ?1,
-                        unlocked_asset_hash = NULL, unlocked_asset_mime_type = NULL,
-                        locked_asset_hash = NULL, locked_asset_mime_type = NULL
-                  WHERE rowid = ?2 AND (
-                        unlocked_asset_identifier IS NOT ?1
-                        OR unlocked_asset_hash IS NOT NULL
-                        OR locked_asset_hash IS NOT NULL
-                  )",
-            )
-            .bind(identifier)
-            .bind(rowid)
-            .execute(&mut *tx)
-            .await?;
-            migrated += result.rows_affected();
-        }
-        tx.commit().await?;
-        Ok(migrated)
-    }
-
-    pub async fn orphan_asset_hashes(&self) -> Result<Vec<String>, ApiError> {
-        let rows = sqlx::query(
-            "SELECT a.sha256 FROM assets a
-              WHERE NOT EXISTS (
-                    SELECT 1 FROM achievement_definitions d
-                     WHERE d.unlocked_asset_hash = a.sha256 OR d.locked_asset_hash = a.sha256
-              )
-              ORDER BY a.sha256",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.into_iter().map(|row| row.get("sha256")).collect())
-    }
-
-    pub async fn delete_orphan_asset_file(
-        &self,
-        hash: &str,
-        path: &std::path::Path,
-    ) -> Result<bool, ApiError> {
-        validate_sha256(hash)?;
-        let _permit = self.acquire_writer().await?;
-        let mut tx = self.pool.begin().await?;
-        let references: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM achievement_definitions
-              WHERE unlocked_asset_hash = ?1 OR locked_asset_hash = ?1",
-        )
-        .bind(hash)
-        .fetch_one(&mut *tx)
-        .await?;
-        if references != 0 {
-            tx.rollback().await?;
-            return Ok(false);
-        }
-        match tokio::fs::remove_file(path).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                tracing::warn!(?error, hash, "could not remove orphaned asset bytes");
-                tx.rollback().await?;
-                return Ok(false);
-            }
-        }
-        sqlx::query("DELETE FROM assets WHERE sha256 = ?1")
-            .bind(hash)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(true)
-    }
-
     pub async fn ingest_progress(
         &self,
         request: &ProgressRequest,
@@ -198,7 +100,7 @@ impl Database {
         validate_progress(request)?;
         let _permit = self.acquire_writer().await?;
         let mut tx = self.pool.begin().await?;
-        let now = Utc::now().timestamp_millis();
+        let now = crate::models::unix_millis_now();
         let mut sessions_inserted = 0;
         let mut sessions_unchanged = 0;
         let mut unlocks_inserted = 0;
@@ -337,7 +239,7 @@ impl Database {
     ) -> Result<CatalogResponse, ApiError> {
         validate_catalog(source, source_game_id, language, request)?;
         let _permit = self.acquire_writer().await?;
-        let now = Utc::now().timestamp_millis();
+        let now = crate::models::unix_millis_now();
         let mut tx = self.pool.begin().await?;
         let game_id = ensure_game(&mut tx, source, source_game_id, now).await?;
         let existing = sqlx::query(
@@ -661,7 +563,7 @@ impl Database {
         .bind(hash)
         .bind(mime_type)
         .bind(byte_len)
-        .bind(Utc::now().timestamp_millis())
+        .bind(crate::models::unix_millis_now())
         .execute(&self.pool)
         .await?;
         let _ = result;
@@ -1096,7 +998,7 @@ impl Database {
         let game_id = self.game_id(source, source_game_id).await?;
         let _permit = self.acquire_writer().await?;
         let mut tx = self.pool.begin().await?;
-        let now = Utc::now().timestamp_millis();
+        let now = crate::models::unix_millis_now();
         sqlx::query(
             "INSERT INTO achievement_image_sources(game_id, language, api_name, identifier, source_url, refreshed_at)
              SELECT DISTINCT c.game_id, c.language, d.api_name, NULL, NULL, ?3

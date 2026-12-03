@@ -41,7 +41,6 @@ async fn app() -> TestApp {
         ingest_token_sha256: Some(hex::encode(Sha256::digest(b"ingest-token"))),
         read_token_sha256: Some(hex::encode(Sha256::digest(b"read-token"))),
         admin_token_sha256: None,
-        migrate_legacy_achievement_assets: false,
     };
     let state = AppState::from_settings(&settings).await.unwrap();
     TestApp {

@@ -29,7 +29,6 @@ async fn app() -> TestApp {
         ingest_token_sha256: Some(ingest),
         read_token_sha256: Some(read),
         admin_token_sha256: Some(admin),
-        migrate_legacy_achievement_assets: false,
     };
     let state = AppState::from_settings(&settings).await.unwrap();
     TestApp {
@@ -502,88 +501,6 @@ async fn catalog_negotiates_assets_and_asset_is_content_addressed() {
 }
 
 #[tokio::test]
-async fn legacy_asset_migration_retains_shared_bytes_until_the_last_reference_is_gone() {
-    let TestApp {
-        router,
-        state,
-        _dir,
-    } = app().await;
-    let image = b"\x89PNG\r\n\x1a\nshared-fixture";
-    let hash = hex::encode(Sha256::digest(image));
-    let image_url =
-        "https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/apps/480/winner.jpg";
-    for catalog in [
-        serde_json::json!({
-            "provider": "krotrek", "fetchedAt": "2026-09-19T00:00:00Z",
-            "completeness": "complete", "achievements": [{
-                "apiName": "RECOVERABLE", "unlockedAssetSha256": hash,
-                "unlockedAssetMimeType": "image/png", "unlockedAssetSourceUrl": image_url
-            }]
-        }),
-        serde_json::json!({
-            "provider": "local", "fetchedAt": "2026-09-19T00:00:00Z",
-            "completeness": "complete", "achievements": [{
-                "apiName": "LEGACY_ONLY", "unlockedAssetSha256": hash,
-                "unlockedAssetMimeType": "image/png"
-            }]
-        }),
-    ] {
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri("/api/v1/games/steam/480/catalogs/english")
-                    .header("authorization", "Bearer ingest-token")
-                    .header("content-type", "application/json")
-                    .body(Body::from(catalog.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-    let response = router
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri(format!("/api/v1/assets/{hash}"))
-                .header("authorization", "Bearer ingest-token")
-                .header("content-type", "image/png")
-                .body(Body::from(image.to_vec()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-
-    assert_eq!(
-        state
-            .db
-            .migrate_recoverable_asset_references()
-            .await
-            .unwrap(),
-        1
-    );
-    assert_eq!(state.assets.cleanup_orphans(&state.db).await.unwrap(), 0);
-    assert!(state.assets.path_for(&hash).is_file());
-    let source = state
-        .db
-        .achievement_image_source("steam", "480", "english", "RECOVERABLE")
-        .await
-        .unwrap();
-    assert_eq!(source.identifier.as_deref(), Some("winner.jpg"));
-    assert!(source.asset_hash.is_none());
-
-    sqlx::query("DELETE FROM catalogs WHERE provider = 'local'")
-        .execute(&state.db.pool)
-        .await
-        .unwrap();
-    assert_eq!(state.assets.cleanup_orphans(&state.db).await.unwrap(), 1);
-    assert!(!state.assets.path_for(&hash).exists());
-}
-
-#[tokio::test]
 async fn unknown_time_unlocks_and_provider_catalogs_are_merged() {
     let TestApp { router, _dir, .. } = app().await;
     let progress = serde_json::json!({
@@ -990,50 +907,6 @@ async fn catalog_upload_renegotiates_registered_assets_whose_bytes_are_gone() {
         .unwrap();
     let json = body_json(put_catalog(&router, catalog).await).await;
     assert_eq!(json["missingAssetHashes"][0], hash);
-}
-
-/// Locked images are intentionally dropped: clients render the locked state
-/// as an overlay on the unlocked image instead of storing a second picture.
-#[tokio::test]
-async fn legacy_asset_migration_drops_locked_images_by_design() {
-    let TestApp {
-        router,
-        state,
-        _dir,
-    } = app().await;
-    let unlocked = b"\x89PNG\r\n\x1a\nunlocked-fixture";
-    let locked = b"\x89PNG\r\n\x1a\nlocked-fixture";
-    let locked_hash = hex::encode(Sha256::digest(locked));
-    let catalog = serde_json::json!({
-        "provider": "krotrek", "fetchedAt": "2026-09-19T00:00:00Z", "completeness": "complete",
-        "achievements": [{
-            "apiName": "A",
-            "unlockedAssetSha256": hex::encode(Sha256::digest(unlocked)),
-            "unlockedAssetMimeType": "image/png",
-            "unlockedAssetSourceUrl": "https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/apps/480/winner.jpg",
-            "lockedAssetSha256": locked_hash, "lockedAssetMimeType": "image/png"
-        }]
-    });
-    assert_eq!(put_catalog(&router, catalog).await.status(), StatusCode::OK);
-    assert_eq!(put_asset(&router, unlocked).await, StatusCode::OK);
-    assert_eq!(put_asset(&router, locked).await, StatusCode::OK);
-
-    assert_eq!(
-        state
-            .db
-            .migrate_recoverable_asset_references()
-            .await
-            .unwrap(),
-        1
-    );
-    let locked_reference: Option<String> =
-        sqlx::query_scalar("SELECT locked_asset_hash FROM achievement_definitions")
-            .fetch_one(&state.db.pool)
-            .await
-            .unwrap();
-    assert_eq!(locked_reference, None);
-    assert_eq!(state.assets.cleanup_orphans(&state.db).await.unwrap(), 2);
-    assert!(!state.assets.path_for(&locked_hash).exists());
 }
 
 #[tokio::test]

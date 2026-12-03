@@ -35,15 +35,6 @@ variable accepts a comma-separated list of SHA-256 fingerprints. Tokens are
 never logged or stored in plaintext. The `KROLLECT_ADMIN_TOKEN_SHA256` scope
 is a superset of ingest and read.
 
-After every Kronoir instance has moved to the achievement-image resolver, set
-`KROLLECT_MIGRATE_LEGACY_ACHIEVEMENT_ASSETS=true` for one or more starts to
-derive identifiers from validated source URLs and remove only unreferenced
-legacy asset files. Leave it disabled during the Krollect-first rollout.
-Migrated definitions also drop their locked-image reference by design: clients
-render the locked state as an overlay on the unlocked image, so the separate
-locked picture is deleted with the other unreferenced bytes and cannot be
-recovered afterwards.
-
 ## API
 
 The checked-in [OpenAPI document](openapi.json) is also served at

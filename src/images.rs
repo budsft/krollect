@@ -67,7 +67,10 @@ impl ImageResolver {
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("krollect/", env!("CARGO_PKG_VERSION")))
             .build()
-            .map_err(|_| ApiError::Internal)?;
+            .map_err(|error| {
+                tracing::error!(error = ?error, "could not build image resolver HTTP client");
+                ApiError::Internal
+            })?;
         Ok(Self {
             client,
             app_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -803,7 +806,12 @@ mod tests {
                 database_url: format!("sqlite://{}", dir.path().join("data.db").display()),
                 asset_dir: dir.path().join("assets"), ..Default::default()
             };
-            let state = crate::AppState::from_settings(&settings).await.unwrap();
+            // Setup logs go to the capture, so print them if setup fails;
+            // otherwise the only clue left is a bare `Internal`.
+            let state = match crate::AppState::from_settings(&settings).await {
+                Ok(state) => state,
+                Err(error) => panic!("setup failed: {error:?}\n{}", capture.text()),
+            };
             let catalog = serde_json::from_value(serde_json::json!({
                 "provider": "krotrek", "fetchedAt": "2026-09-19T00:00:00Z", "completeness": "complete",
                 "achievements": [{"apiName": "A", "unlockedAssetSourceUrl":

@@ -8,6 +8,15 @@ on:
       - 'v*'
   workflow_dispatch:
 
+# Serialize whole runs per ref, not just the publish job: the Checks job runs
+# first, so job-level concurrency let a newer commit publish `latest` before
+# an older one that then overwrote it. GitHub keeps at most one pending run
+# per group and replaces it with newer ones, so an older run never publishes
+# after a newer one.
+concurrency:
+  group: publish-image-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   checks:
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
@@ -22,9 +31,6 @@ jobs:
     permissions:
       contents: read
       packages: write
-    concurrency:
-      group: publish-image-main
-      cancel-in-progress: false
     steps:
       - name: Check out repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

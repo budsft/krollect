@@ -7,6 +7,13 @@ on:
 permissions:
   contents: read
 
+env:
+  # Incremental artifacts are never reused in CI and only bloat the cache.
+  CARGO_INCREMENTAL: 0
+  # Matches Cargo.toml rust-version and the Dockerfile builder image.
+  RUST_TOOLCHAIN: "1.94"
+  CARGO_AUDIT_VERSION: 0.23.0
+
 jobs:
   checks:
     runs-on: ubuntu-latest
@@ -16,11 +23,27 @@ jobs:
         with:
           persist-credentials: false
 
-      # Matches Cargo.toml rust-version and the Dockerfile builder image.
       - name: Install Rust toolchain
+        id: toolchain
         run: |
-          rustup toolchain install 1.94 --profile minimal --component clippy,rustfmt
-          rustup default 1.94
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustup default "$RUST_TOOLCHAIN"
+          echo "rustc=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      # Caches are saved only from main (see the save steps below), so pull
+      # requests, including Dependabot's, restore main's cache and never
+      # write their own entries.
+      - name: Restore Cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-${{ runner.os }}-rustc${{ steps.toolchain.outputs.rustc }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-rustc${{ steps.toolchain.outputs.rustc }}-
 
       - name: Check formatting
         run: cargo fmt --check
@@ -31,10 +54,40 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+      - name: Restore cargo-audit
+        id: audit-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-${{ runner.os }}-${{ env.CARGO_AUDIT_VERSION }}
+
       - name: Install cargo-audit
-        run: |
-          rustup toolchain install stable --profile minimal
-          cargo +stable install cargo-audit --locked
+        if: steps.audit-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-audit --locked --version "$CARGO_AUDIT_VERSION"
 
       - name: Audit dependencies
         run: cargo audit
+
+      - name: Save cargo-audit
+        if: github.ref == 'refs/heads/main' && steps.audit-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-${{ runner.os }}-${{ env.CARGO_AUDIT_VERSION }}
+
+      # Krollect's own artifacts, test binaries included, change on every
+      # commit; keep only the compiled dependencies.
+      - name: Trim Cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        run: cargo clean -p krollect
+
+      - name: Save Cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-${{ runner.os }}-rustc${{ steps.toolchain.outputs.rustc }}-${{ hashFiles('Cargo.lock') }}

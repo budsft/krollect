@@ -88,7 +88,9 @@ progress bodies are limited to 256 KiB and catalog bodies to 4 MiB.
 Krollect requires Rust 1.94 or newer. The **Checks** workflow runs
 `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`,
 `cargo test --locked`, and `cargo audit` on pull requests and before every
-image publish. Dependabot opens security fixes as they are published and weekly
+image publish. It caches compiled dependencies and the `cargo-audit` binary;
+caches are saved only from `main`, keyed by the exact `rustc` version and
+`Cargo.lock`, and pull requests restore them without writing their own. Dependabot opens security fixes as they are published and weekly
 grouped updates for Cargo crates, GitHub Actions, and the digest-pinned Docker
 base images; Rust toolchain bumps stay manual because the Dockerfile, the
 Checks workflow, and `rust-version` must move together.

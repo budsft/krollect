@@ -59,12 +59,21 @@ async fn readiness_checks_database_and_asset_storage_without_authentication() {
         serde_json::json!({"status": "ok", "database": "ok", "assets": "ok"})
     );
 
-    tokio::fs::remove_dir(app.state.assets.root()).await.unwrap();
+    tokio::fs::remove_dir(app.state.assets.root())
+        .await
+        .unwrap();
     let response = app.router.clone().oneshot(request()).await.unwrap();
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    tokio::fs::create_dir(app.state.assets.root()).await.unwrap();
+    tokio::fs::create_dir(app.state.assets.root())
+        .await
+        .unwrap();
     assert_eq!(
-        app.router.clone().oneshot(request()).await.unwrap().status(),
+        app.router
+            .clone()
+            .oneshot(request())
+            .await
+            .unwrap()
+            .status(),
         StatusCode::OK
     );
 
@@ -99,6 +108,7 @@ fn checked_in_openapi_covers_the_versioned_contract() {
         document["components"]["schemas"]["AchievementStatus"]["properties"]["unlocked"]["type"],
         "boolean"
     );
+    assert_eq!(document["info"]["version"], env!("CARGO_PKG_VERSION"));
 }
 
 #[tokio::test]
@@ -895,4 +905,249 @@ async fn protected_reads_and_malformed_json_are_structured() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let json = body_json(response).await;
     assert_eq!(json["error"]["code"], "invalid_json");
+}
+
+async fn put_catalog(router: &Router, catalog: serde_json::Value) -> axum::response::Response {
+    router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/games/steam/480/catalogs/english")
+                .header("authorization", "Bearer ingest-token")
+                .header("content-type", "application/json")
+                .body(Body::from(catalog.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn put_asset(router: &Router, image: &[u8]) -> StatusCode {
+    router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!(
+                    "/api/v1/assets/{}",
+                    hex::encode(Sha256::digest(image))
+                ))
+                .header("authorization", "Bearer ingest-token")
+                .header("content-type", "image/png")
+                .body(Body::from(image.to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+}
+
+async fn get_json(router: &Router, uri: &str) -> (StatusCode, serde_json::Value) {
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header("authorization", "Bearer read-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    (response.status(), body_json(response).await)
+}
+
+#[tokio::test]
+async fn catalog_upload_renegotiates_registered_assets_whose_bytes_are_gone() {
+    let TestApp {
+        router,
+        state,
+        _dir,
+    } = app().await;
+    let image = b"\x89PNG\r\n\x1a\npresence-fixture";
+    let hash = hex::encode(Sha256::digest(image));
+    let catalog = serde_json::json!({
+        "provider": "krotrek", "fetchedAt": "2026-09-19T00:00:00Z", "completeness": "complete",
+        "achievements": [{"apiName": "A", "lockedAssetSha256": hash, "lockedAssetMimeType": "image/png"}]
+    });
+    assert_eq!(
+        put_catalog(&router, catalog.clone()).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(put_asset(&router, image).await, StatusCode::OK);
+    let json = body_json(put_catalog(&router, catalog.clone()).await).await;
+    assert!(json["missingAssetHashes"].as_array().unwrap().is_empty());
+
+    tokio::fs::write(state.assets.path_for(&hash), b"short")
+        .await
+        .unwrap();
+    let json = body_json(put_catalog(&router, catalog.clone()).await).await;
+    assert_eq!(json["missingAssetHashes"][0], hash);
+
+    tokio::fs::remove_file(state.assets.path_for(&hash))
+        .await
+        .unwrap();
+    let json = body_json(put_catalog(&router, catalog).await).await;
+    assert_eq!(json["missingAssetHashes"][0], hash);
+}
+
+/// Locked images are intentionally dropped: clients render the locked state
+/// as an overlay on the unlocked image instead of storing a second picture.
+#[tokio::test]
+async fn legacy_asset_migration_drops_locked_images_by_design() {
+    let TestApp {
+        router,
+        state,
+        _dir,
+    } = app().await;
+    let unlocked = b"\x89PNG\r\n\x1a\nunlocked-fixture";
+    let locked = b"\x89PNG\r\n\x1a\nlocked-fixture";
+    let locked_hash = hex::encode(Sha256::digest(locked));
+    let catalog = serde_json::json!({
+        "provider": "krotrek", "fetchedAt": "2026-09-19T00:00:00Z", "completeness": "complete",
+        "achievements": [{
+            "apiName": "A",
+            "unlockedAssetSha256": hex::encode(Sha256::digest(unlocked)),
+            "unlockedAssetMimeType": "image/png",
+            "unlockedAssetSourceUrl": "https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/apps/480/winner.jpg",
+            "lockedAssetSha256": locked_hash, "lockedAssetMimeType": "image/png"
+        }]
+    });
+    assert_eq!(put_catalog(&router, catalog).await.status(), StatusCode::OK);
+    assert_eq!(put_asset(&router, unlocked).await, StatusCode::OK);
+    assert_eq!(put_asset(&router, locked).await, StatusCode::OK);
+
+    assert_eq!(
+        state
+            .db
+            .migrate_recoverable_asset_references()
+            .await
+            .unwrap(),
+        1
+    );
+    let locked_reference: Option<String> =
+        sqlx::query_scalar("SELECT locked_asset_hash FROM achievement_definitions")
+            .fetch_one(&state.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(locked_reference, None);
+    assert_eq!(state.assets.cleanup_orphans(&state.db).await.unwrap(), 2);
+    assert!(!state.assets.path_for(&locked_hash).exists());
+}
+
+#[tokio::test]
+async fn achievement_pages_use_stable_keyset_cursors() {
+    let TestApp { router, _dir, .. } = app().await;
+    let definitions = |names: &[(&str, f64)]| {
+        names
+            .iter()
+            .map(|(name, rarity)| serde_json::json!({"apiName": name, "rarityPercent": rarity}))
+            .collect::<Vec<_>>()
+    };
+    let catalog = serde_json::json!({
+        "provider": "krotrek", "fetchedAt": "2026-09-19T00:00:00Z", "completeness": "complete",
+        "achievements": definitions(&[("A", 10.0), ("B", 20.0), ("C", 30.0), ("D", 40.0)])
+    });
+    assert_eq!(put_catalog(&router, catalog).await.status(), StatusCode::OK);
+    let page = "/api/v1/games/steam/480/achievements?state=locked&limit=2";
+    let (status, first) = get_json(&router, page).await;
+    assert_eq!(status, StatusCode::OK);
+    let names = |json: &serde_json::Value| {
+        json["achievements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["apiName"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&first), ["A", "B"]);
+    let cursor = first["nextCursor"].as_str().unwrap().to_owned();
+
+    // A new rarer achievement sorts before the cursor; offset paging would
+    // repeat "B", keyset paging continues after it.
+    let partial = serde_json::json!({
+        "provider": "krotrek", "fetchedAt": "2026-09-20T00:00:00Z", "completeness": "partial",
+        "achievements": definitions(&[("AA", 1.0)])
+    });
+    assert_eq!(put_catalog(&router, partial).await.status(), StatusCode::OK);
+    let (status, second) = get_json(&router, &format!("{page}&cursor={cursor}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(names(&second), ["C", "D"]);
+    assert!(second["nextCursor"].is_null());
+
+    // Offset cursors issued before keyset paging remain valid.
+    let (status, legacy) = get_json(&router, &format!("{page}&cursor=a1-3")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(names(&legacy), ["C", "D"]);
+
+    for invalid in ["garbage", "a2.u.5.41", "a2.l.zz.41", "a1-ff"] {
+        let (status, json) = get_json(&router, &format!("{page}&cursor={invalid}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+        assert_eq!(json["error"]["code"], "invalid_cursor");
+    }
+}
+
+#[tokio::test]
+async fn oversized_bodies_use_the_json_error_envelope() {
+    let TestApp { router, _dir, .. } = app().await;
+    let body = vec![0_u8; 600 * 1024];
+    for declare_length in [true, false] {
+        let mut request = Request::builder()
+            .method("PUT")
+            .uri(format!("/api/v1/assets/{}", "a".repeat(64)))
+            .header("authorization", "Bearer ingest-token")
+            .header("content-type", "image/png");
+        if declare_length {
+            request = request.header("content-length", body.len());
+        }
+        let response = router
+            .clone()
+            .oneshot(request.body(Body::from(body.clone())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            body_json(response).await["error"]["code"],
+            "payload_too_large"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bearer_scheme_is_case_insensitive() {
+    let TestApp { router, _dir, .. } = app().await;
+    for (authorization, expected) in [
+        ("bearer read-token", StatusCode::OK),
+        ("BEARER read-token", StatusCode::OK),
+        ("Basic read-token", StatusCode::UNAUTHORIZED),
+        ("Bearer", StatusCode::UNAUTHORIZED),
+        ("Bearer ", StatusCode::UNAUTHORIZED),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/games")
+                    .header("authorization", authorization)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{authorization}");
+    }
+}
+
+#[tokio::test]
+async fn database_parent_directories_are_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("nested/data/krollect.db");
+    let settings = Settings {
+        database_url: format!("sqlite://{}", database.display()),
+        asset_dir: dir.path().join("assets"),
+        ..Settings::default()
+    };
+    AppState::from_settings(&settings).await.unwrap();
+    assert!(database.is_file());
 }

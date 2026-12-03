@@ -96,6 +96,11 @@ impl AppState {
             settings.admin_token_sha256.as_deref(),
         )
         .map_err(|error| ApiError::bad_request("invalid_token_configuration", error))?;
+        if auth.is_empty() {
+            tracing::warn!(
+                "no token fingerprints are configured; every /api/v1 request will be rejected"
+            );
+        }
         Ok(Self {
             db,
             assets,

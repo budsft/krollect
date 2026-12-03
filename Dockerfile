@@ -1,10 +1,10 @@
-FROM rust:1.88-bookworm AS builder
+FROM rust:1.94-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY migrations ./migrations
 COPY src ./src
 COPY openapi.json README.md ./
-RUN cargo build --release
+RUN cargo build --release --locked
 
 FROM debian:bookworm-slim
 RUN groupadd --system --gid 10001 krollect \

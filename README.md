@@ -39,6 +39,10 @@ After every Kronoir instance has moved to the achievement-image resolver, set
 `KROLLECT_MIGRATE_LEGACY_ACHIEVEMENT_ASSETS=true` for one or more starts to
 derive identifiers from validated source URLs and remove only unreferenced
 legacy asset files. Leave it disabled during the Krollect-first rollout.
+Migrated definitions also drop their locked-image reference by design: clients
+render the locked state as an overlay on the unlocked image, so the separate
+locked picture is deleted with the other unreferenced bytes and cannot be
+recovered afterwards.
 
 ## API
 
@@ -54,8 +58,13 @@ The checked-in [OpenAPI document](openapi.json) is also served at
   normalized catalog. Catalog revisions are assigned by Krollect from the
   provider, fetched time, and canonical content digest. `complete` snapshots
   may remove absent definitions only for that provider; `partial` and
-  `degraded` snapshots merge additively. Response `missingAssetHashes` is the
-  upload negotiation list.
+  `degraded` snapshots merge additively. Every accepted snapshot advances the
+  stored `fetchedAt`, and an older snapshot is rejected with `409
+  stale_catalog`, so a complete snapshot that arrives after a newer partial
+  one must be re-fetched rather than overwriting newer data. Response
+  `missingAssetHashes` is the upload negotiation list; it reports referenced
+  assets that are unregistered or whose stored file is missing or the wrong
+  size.
 - `POST /api/v1/assets/missing` reconciles a bounded hash list.
 - `PUT/GET /api/v1/assets/{sha256}` validates image magic bytes, MIME, size,
   and SHA-256 before atomically publishing content-addressed files. Catalogs
@@ -66,14 +75,29 @@ The checked-in [OpenAPI document](openapi.json) is also served at
   locked achievements independently with a bounded limit and opaque cursor.
 - `GET /api/v1/games/{source}/{sourceGameId}/achievement-image` streams a
   validated image without storing it, rebuilding Steam CDN URLs and refreshing
-  provider metadata when a retained source stops working.
+  provider metadata when a retained source stops working. Provider results are
+  kept in a resolver-owned table, so catalog definitions always hold what
+  clients uploaded. Each request spends at most about 5 seconds per pass on
+  CDN candidates and 8 seconds on a metadata refresh; failed CDN URLs are
+  skipped for a minute, failed refreshes back off for an hour, and metadata
+  checked within ten minutes is not fetched again.
 - `POST /api/v1/games/summaries` returns up to 100 requested game summaries in
   caller order, omitting unknown games. It is intended for bounded shelf views
   that must avoid one request per game.
 
+Bearer scheme names are case-insensitive. Oversized bodies return `413` with
+the standard JSON error envelope.
+
 Wire timestamps are RFC3339; numeric timestamp values, when accepted for
 repair tooling, are Unix milliseconds. Asset images are limited to 512 KiB;
 progress bodies are limited to 256 KiB and catalog bodies to 4 MiB.
+
+## Development
+
+Krollect requires Rust 1.94 or newer. The **Checks** workflow runs
+`cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`,
+`cargo test --locked`, and `cargo audit` on pull requests and before every
+image publish.
 
 ## Operations
 
@@ -85,7 +109,8 @@ storage.
 
 Compose uses `ghcr.io/budsft/krollect:latest`. The **Publish Docker image**
 GitHub Actions workflow publishes a Linux AMD64 image on every push to `main`
-and on version tags such as `v0.1.4`. It can also be run manually from the
+and on version tags such as `v0.1.4`, once the **Checks** job passes; a
+failing check publishes nothing. It can also be run manually from the
 repository's **Actions** tab on `main`. Main publishes `latest` and
 `sha-<full-commit-SHA>` tags; version tags publish `v0.1.4`, `0.1.4`, and the
 commit-SHA tag without changing `latest`. Release tags must match the version

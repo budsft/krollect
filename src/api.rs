@@ -16,7 +16,7 @@ use crate::{
     AppState,
     assets::MAX_ASSET_BYTES,
     auth::{Auth, Scope},
-    error::ApiError,
+    error::{ApiError, ErrorCode},
     models::{
         AchievementState, CatalogRequest, GameSummaryLookupRequest, MAX_ASSET_HASHES,
         MissingAssetsRequest, ProgressRequest, validate_achievement_key, validate_game,
@@ -72,6 +72,7 @@ pub fn router(state: AppState) -> Router {
             get(achievement_image),
         )
         .with_state(state)
+        .layer(axum::middleware::from_fn(json_payload_too_large))
         .layer(
             ServiceBuilder::new()
                 .layer(ConcurrencyLimitLayer::new(256))
@@ -88,6 +89,18 @@ async fn request_timeout(request: axum::extract::Request, next: Next) -> Respons
         Ok(response) => response,
         Err(_) => ApiError::RequestTimeout.into_response(),
     }
+}
+
+/// Body-limit layers and the `Bytes` extractor answer oversized bodies with a
+/// plain-text 413; rewrite those into the structured error envelope.
+async fn json_payload_too_large(request: axum::extract::Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    if response.status() == StatusCode::PAYLOAD_TOO_LARGE
+        && response.extensions().get::<ErrorCode>().is_none()
+    {
+        return ApiError::PayloadTooLarge.into_response();
+    }
+    response
 }
 
 struct ApiJson<T>(T);
@@ -181,13 +194,19 @@ async fn upload_catalog(
         .db
         .ingest_catalog(&source, &source_game_id, &language, &request)
         .await?;
-    let hashes = state
+    // Registered assets only need a cheap presence and size check here; bytes
+    // are fully verified on every read and by POST /api/v1/assets/missing.
+    let references = state
         .db
-        .catalog_asset_hashes(&source, &source_game_id, &language, &request.provider)
+        .catalog_asset_refs(&source, &source_game_id, &language, &request.provider)
         .await?;
     let mut missing = Vec::new();
-    for hash in hashes {
-        if !state.assets.is_available(&state.db, &hash).await {
+    for (hash, byte_len) in references {
+        let present = match byte_len {
+            Some(byte_len) => state.assets.is_present(&hash, byte_len).await,
+            None => false,
+        };
+        if !present {
             missing.push(hash);
         }
     }
@@ -215,10 +234,9 @@ async fn missing_assets(
         validate_sha256(hash)?;
     }
     let checked = request.hashes.len();
-    let database_missing = state.db.missing_assets(&request.hashes).await?.missing;
     let mut missing = Vec::new();
     for hash in request.hashes {
-        if database_missing.contains(&hash) || !state.assets.is_available(&state.db, &hash).await {
+        if !state.assets.is_available(&state.db, &hash).await {
             missing.push(hash);
         }
     }

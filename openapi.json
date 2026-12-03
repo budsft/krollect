@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Krollect API",
-    "version": "0.1.0",
+    "version": "0.1.4",
     "description": "Authoritative playtime and achievement storage for Krotrek. Timestamps are RFC3339 on the wire and stored as Unix milliseconds."
   },
   "servers": [{"url": "/"}],
@@ -22,7 +22,7 @@
         "summary": "Upload a normalized achievement catalog",
         "parameters": [{"$ref": "#/components/parameters/source"}, {"$ref": "#/components/parameters/sourceGameId"}, {"$ref": "#/components/parameters/language"}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CatalogRequest"}}}},
-        "responses": {"200": {"description": "Catalog committed", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CatalogResponse"}}}}, "409": {"description": "Stale or conflicting catalog"}}
+        "responses": {"200": {"description": "Catalog committed", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CatalogResponse"}}}}, "409": {"description": "Stale or conflicting catalog. A snapshot is stale when its fetchedAt is older than the stored catalog's fetchedAt for the same provider and language; any accepted snapshot, including partial and degraded ones, advances it. A complete snapshot that arrives after a newer partial snapshot is therefore rejected and must be re-fetched."}}
       }
     },
     "/api/v1/assets/missing": {

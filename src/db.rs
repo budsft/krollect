@@ -13,10 +13,9 @@ use crate::{
     models::{
         AchievementCounts, AchievementListResponse, AchievementState, AchievementView,
         CatalogRequest, CatalogResponse, GameListResponse, GameProgressResponse, GameRef,
-        GameSummary, GameSummaryLookupResponse, MissingAssetsResponse, ProgressRequest,
-        ProgressResponse, SessionCounts, SessionListResponse, SessionView, asset_identifier,
-        canonical_catalog_digest, valid_steam_asset_url, validate_catalog, validate_progress,
-        validate_sha256,
+        GameSummary, GameSummaryLookupResponse, ProgressRequest, ProgressResponse, SessionCounts,
+        SessionListResponse, SessionView, asset_identifier, canonical_catalog_digest,
+        valid_steam_asset_url, validate_catalog, validate_progress, validate_sha256,
     },
 };
 
@@ -29,9 +28,16 @@ pub struct Database {
 #[derive(Debug, Clone)]
 pub struct AchievementImageSource {
     pub asset_hash: Option<String>,
+    /// Source uploaded in the highest-priority catalog definition.
     pub source_url: Option<String>,
     pub identifier: Option<String>,
+    /// When a catalog upload last confirmed the catalog source.
     pub refreshed_at: Option<i64>,
+    /// Source discovered by the resolver from provider metadata.
+    pub resolved_source_url: Option<String>,
+    pub resolved_identifier: Option<String>,
+    /// When the resolver last checked provider metadata for this achievement.
+    pub resolved_at: Option<i64>,
 }
 
 impl Database {
@@ -44,6 +50,17 @@ impl Database {
             .foreign_keys(true)
             .synchronous(SqliteSynchronous::Full)
             .busy_timeout(Duration::from_secs(5));
+        // SQLite creates the database file but not its parent directory.
+        if let Some(parent) = options
+            .get_filename()
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            tokio::fs::create_dir_all(parent).await.map_err(|error| {
+                tracing::error!(error = ?error, "could not create database directory");
+                ApiError::Internal
+            })?;
+        }
         let pool = SqlitePoolOptions::new()
             .min_connections(1)
             .max_connections(8)
@@ -343,9 +360,7 @@ impl Database {
                 ));
             }
         }
-        let (catalog_id, old_revision, old_complete, assigned_revision) = if let Some(row) =
-            existing
-        {
+        let (catalog_id, assigned_revision) = if let Some(row) = existing {
             let old_revision = row.get::<i64, _>("revision");
             let old_digest = row.get::<String, _>("content_digest");
             let fetched_at = request.fetched_at.0;
@@ -388,7 +403,7 @@ impl Database {
                     .execute(&mut *tx)
                     .await?;
             }
-            (catalog_id, old_revision, old_complete, assigned_revision)
+            (catalog_id, assigned_revision)
         } else {
             let result = sqlx::query(
                 "INSERT INTO catalogs(game_id, language, provider, fetched_at, complete, content_digest, revision)
@@ -403,7 +418,7 @@ impl Database {
             .bind(0_i64)
             .execute(&mut *tx)
             .await?;
-            (result.last_insert_rowid(), -1, false, 0)
+            (result.last_insert_rowid(), 0)
         };
 
         let mut inserted = 0;
@@ -583,7 +598,6 @@ impl Database {
         }
         let missing_asset_hashes = missing_assets_for_catalog(&mut tx, catalog_id).await?;
         tx.commit().await?;
-        let _ = (old_revision, old_complete);
         Ok(CatalogResponse {
             game: GameRef {
                 source: source.to_owned(),
@@ -599,33 +613,17 @@ impl Database {
         })
     }
 
-    pub async fn missing_assets(
-        &self,
-        hashes: &[String],
-    ) -> Result<MissingAssetsResponse, ApiError> {
-        let mut missing = Vec::new();
-        for hash in hashes {
-            let found = sqlx::query("SELECT 1 FROM assets WHERE sha256 = ?1")
-                .bind(hash)
-                .fetch_optional(&self.pool)
-                .await?
-                .is_some();
-            if !found {
-                missing.push(hash.clone());
-            }
-        }
-        Ok(MissingAssetsResponse { missing })
-    }
-
-    pub async fn catalog_asset_hashes(
+    /// Asset hashes referenced by one provider catalog, with the registered
+    /// byte length when the asset metadata exists.
+    pub async fn catalog_asset_refs(
         &self,
         source: &str,
         source_game_id: &str,
         language: &str,
         provider: &str,
-    ) -> Result<Vec<String>, ApiError> {
+    ) -> Result<Vec<(String, Option<i64>)>, ApiError> {
         let rows = sqlx::query(
-            "SELECT hash FROM (
+            "SELECT refs.hash, a.byte_len FROM (
                 SELECT d.locked_asset_hash AS hash FROM achievement_definitions d
                   JOIN catalogs c ON c.id = d.catalog_id JOIN games g ON g.id = c.game_id
                  WHERE g.source = ?1 AND g.source_game_id = ?2 AND c.language = ?3 AND c.provider = ?4 AND d.locked_asset_hash IS NOT NULL
@@ -633,7 +631,7 @@ impl Database {
                 SELECT d.unlocked_asset_hash AS hash FROM achievement_definitions d
                   JOIN catalogs c ON c.id = d.catalog_id JOIN games g ON g.id = c.game_id
                  WHERE g.source = ?1 AND g.source_game_id = ?2 AND c.language = ?3 AND c.provider = ?4 AND d.unlocked_asset_hash IS NOT NULL
-             ) refs ORDER BY hash",
+             ) refs LEFT JOIN assets a ON a.sha256 = refs.hash ORDER BY refs.hash",
         )
         .bind(source)
         .bind(source_game_id)
@@ -641,7 +639,10 @@ impl Database {
         .bind(provider)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows.into_iter().map(|row| row.get("hash")).collect())
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.get("hash"), row.get("byte_len")))
+            .collect())
     }
 
     pub async fn register_asset(
@@ -702,7 +703,7 @@ impl Database {
             query.push_str(" WHERE g.id > ?1");
         }
         query.push_str(" ORDER BY g.id LIMIT ?");
-        let mut sql = sqlx::query(&query);
+        let mut sql = sqlx::query(sqlx::AssertSqlSafe(query.as_str()));
         if let Some(cursor) = cursor {
             sql = sql.bind(cursor);
         }
@@ -777,7 +778,7 @@ impl Database {
                  ON g.source = r.source AND g.source_game_id = r.source_game_id
               ORDER BY r.position"
         );
-        let mut sql = sqlx::query(&query);
+        let mut sql = sqlx::query(sqlx::AssertSqlSafe(query.as_str()));
         for (position, game) in games.iter().enumerate() {
             sql = sql
                 .bind(position as i64)
@@ -800,6 +801,16 @@ impl Database {
         })
     }
 
+    async fn game_id(&self, source: &str, source_game_id: &str) -> Result<i64, ApiError> {
+        sqlx::query("SELECT id FROM games WHERE source = ?1 AND source_game_id = ?2")
+            .bind(source)
+            .bind(source_game_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(|row| row.get::<i64, _>("id"))
+            .ok_or_else(|| ApiError::not_found("game_not_found", "game was not found"))
+    }
+
     pub async fn game_progress(
         &self,
         source: &str,
@@ -807,12 +818,7 @@ impl Database {
         language: &str,
     ) -> Result<GameProgressResponse, ApiError> {
         let game = self.game_summary(source, source_game_id).await?;
-        let game_id = sqlx::query("SELECT id FROM games WHERE source = ?1 AND source_game_id = ?2")
-            .bind(source)
-            .bind(source_game_id)
-            .fetch_one(&self.pool)
-            .await?
-            .get::<i64, _>("id");
+        let game_id = self.game_id(source, source_game_id).await?;
         let sessions = sqlx::query(
             "SELECT id, duration_seconds, ended_at, received_at FROM sessions
              WHERE game_id = ?1 ORDER BY ended_at DESC, id DESC LIMIT 100",
@@ -828,6 +834,19 @@ impl Database {
             received_at: row.get("received_at"),
         })
         .collect();
+        Ok(GameProgressResponse {
+            game,
+            sessions,
+            achievements: self.achievement_views(game_id, language).await?,
+        })
+    }
+
+    /// Merged achievement views for one game and language, ordered by key.
+    async fn achievement_views(
+        &self,
+        game_id: i64,
+        language: &str,
+    ) -> Result<Vec<AchievementView>, ApiError> {
         let rows = sqlx::query(
             "SELECT d.api_name, d.title, d.description, d.hidden, d.rarity,
                     d.locked_asset_hash, d.locked_asset_mime_type, d.unlocked_asset_hash,
@@ -972,11 +991,7 @@ impl Database {
                     image_available: false,
                 });
         }
-        Ok(GameProgressResponse {
-            game,
-            sessions,
-            achievements: achievements.into_values().collect(),
-        })
+        Ok(achievements.into_values().collect())
     }
 
     pub async fn achievement_page(
@@ -988,45 +1003,38 @@ impl Database {
         limit: usize,
         cursor: Option<&str>,
     ) -> Result<AchievementListResponse, ApiError> {
+        let game_id = self.game_id(source, source_game_id).await?;
         let mut achievements = self
-            .game_progress(source, source_game_id, language)
+            .achievement_views(game_id, language)
             .await?
-            .achievements
             .into_iter()
             .filter(|achievement| {
                 achievement.unlocked == matches!(state, AchievementState::Unlocked)
             })
             .collect::<Vec<_>>();
-        achievements.sort_by(|left, right| match state {
-            AchievementState::Unlocked => right
-                .unlocked_at
-                .unwrap_or(-1)
-                .cmp(&left.unlocked_at.unwrap_or(-1))
-                .then_with(|| left.api_name.cmp(&right.api_name)),
-            AchievementState::Locked => match (left.rarity, right.rarity) {
-                (Some(left_rarity), Some(right_rarity)) => left_rarity
-                    .partial_cmp(&right_rarity)
-                    .unwrap_or(Ordering::Equal)
-                    .then_with(|| left.api_name.cmp(&right.api_name)),
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (None, None) => left.api_name.cmp(&right.api_name),
-            },
+        achievements.sort_by(|left, right| {
+            compare_page_keys(state, &PageKey::of(left), &PageKey::of(right))
         });
-        let offset = match cursor {
+        let start = match cursor {
             None => 0,
-            Some(value) => value
+            // Offset cursors issued before keyset paging remain accepted.
+            Some(value) if value.starts_with("a1-") => value
                 .strip_prefix("a1-")
                 .and_then(|value| usize::from_str_radix(value, 16).ok())
-                .ok_or_else(|| ApiError::bad_request("invalid_cursor", "cursor is invalid"))?,
+                .filter(|offset| *offset <= achievements.len())
+                .ok_or_else(invalid_cursor)?,
+            Some(value) => {
+                let after = PageKey::decode(state, value).ok_or_else(invalid_cursor)?;
+                achievements.partition_point(|achievement| {
+                    compare_page_keys(state, &PageKey::of(achievement), &after) != Ordering::Greater
+                })
+            }
         };
-        if offset > achievements.len() {
-            return Err(ApiError::bad_request("invalid_cursor", "cursor is invalid"));
-        }
-        let end = offset.saturating_add(limit).min(achievements.len());
-        let next_cursor = (end < achievements.len()).then(|| format!("a1-{end:x}"));
+        let end = start.saturating_add(limit).min(achievements.len());
+        let next_cursor =
+            (end < achievements.len()).then(|| PageKey::of(&achievements[end - 1]).encode(state));
         Ok(AchievementListResponse {
-            achievements: achievements[offset..end].to_vec(),
+            achievements: achievements[start..end].to_vec(),
             next_cursor,
         })
     }
@@ -1040,9 +1048,13 @@ impl Database {
     ) -> Result<AchievementImageSource, ApiError> {
         let row = sqlx::query(
             "SELECT d.unlocked_asset_hash, d.unlocked_asset_source_url,
-                    d.unlocked_asset_identifier, d.image_source_refreshed_at
+                    d.unlocked_asset_identifier, d.image_source_refreshed_at,
+                    s.identifier AS resolved_identifier, s.source_url AS resolved_source_url,
+                    s.refreshed_at AS resolved_at
                FROM games g JOIN catalogs c ON c.game_id = g.id
                JOIN achievement_definitions d ON d.catalog_id = c.id
+               LEFT JOIN achievement_image_sources s
+                 ON s.game_id = g.id AND s.language = c.language AND s.api_name = d.api_name
               WHERE g.source = ?1 AND g.source_game_id = ?2 AND c.language = ?3
                 AND d.api_name = ?4
               ORDER BY CASE c.provider
@@ -1064,9 +1076,16 @@ impl Database {
             source_url: row.get("unlocked_asset_source_url"),
             identifier: row.get("unlocked_asset_identifier"),
             refreshed_at: row.get("image_source_refreshed_at"),
+            resolved_source_url: row.get("resolved_source_url"),
+            resolved_identifier: row.get("resolved_identifier"),
+            resolved_at: row.get("resolved_at"),
         })
     }
 
+    /// Record provider metadata in the resolver-owned table. Every catalog
+    /// achievement for the game and language is marked as checked, so
+    /// achievements the provider omits are not re-fetched on each request.
+    /// Catalog definitions are never modified.
     pub async fn refresh_achievement_image_sources(
         &self,
         source: &str,
@@ -1074,26 +1093,32 @@ impl Database {
         language: &str,
         values: &[(String, String, String)],
     ) -> Result<(), ApiError> {
+        let game_id = self.game_id(source, source_game_id).await?;
         let _permit = self.acquire_writer().await?;
         let mut tx = self.pool.begin().await?;
         let now = Utc::now().timestamp_millis();
+        sqlx::query(
+            "INSERT INTO achievement_image_sources(game_id, language, api_name, identifier, source_url, refreshed_at)
+             SELECT DISTINCT c.game_id, c.language, d.api_name, NULL, NULL, ?3
+               FROM catalogs c JOIN achievement_definitions d ON d.catalog_id = c.id
+              WHERE c.game_id = ?1 AND c.language = ?2
+             ON CONFLICT(game_id, language, api_name) DO UPDATE SET refreshed_at = excluded.refreshed_at",
+        )
+        .bind(game_id)
+        .bind(language)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
         for (api_name, identifier, source_url) in values {
             sqlx::query(
-                "UPDATE achievement_definitions
-                    SET unlocked_asset_identifier = ?1, unlocked_asset_source_url = ?2,
-                        image_source_refreshed_at = ?3
-                  WHERE api_name = ?4 AND catalog_id IN (
-                        SELECT c.id FROM catalogs c JOIN games g ON g.id = c.game_id
-                         WHERE g.source = ?5 AND g.source_game_id = ?6 AND c.language = ?7
-                  )",
+                "UPDATE achievement_image_sources SET identifier = ?1, source_url = ?2
+                  WHERE game_id = ?3 AND language = ?4 AND api_name = ?5",
             )
             .bind(identifier)
             .bind(source_url)
-            .bind(now)
-            .bind(api_name)
-            .bind(source)
-            .bind(source_game_id)
+            .bind(game_id)
             .bind(language)
+            .bind(api_name)
             .execute(&mut *tx)
             .await?;
         }
@@ -1108,13 +1133,7 @@ impl Database {
         limit: i64,
         cursor: Option<&str>,
     ) -> Result<SessionListResponse, ApiError> {
-        let game_id = sqlx::query("SELECT id FROM games WHERE source = ?1 AND source_game_id = ?2")
-            .bind(source)
-            .bind(source_game_id)
-            .fetch_optional(&self.pool)
-            .await?
-            .map(|row| row.get::<i64, _>("id"))
-            .ok_or_else(|| ApiError::not_found("game_not_found", "game was not found"))?;
+        let game_id = self.game_id(source, source_game_id).await?;
         let parsed_cursor = cursor
             .map(|value| {
                 let (ended_at, id) = value
@@ -1136,7 +1155,7 @@ impl Database {
             sql.push_str(" AND (ended_at < ?2 OR (ended_at = ?2 AND id < ?3))");
         }
         sql.push_str(" ORDER BY ended_at DESC, id DESC LIMIT ?");
-        let mut query = sqlx::query(&sql).bind(game_id);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(game_id);
         if let Some((ended_at, id)) = &parsed_cursor {
             query = query.bind(ended_at).bind(id);
         }
@@ -1200,4 +1219,85 @@ async fn missing_assets_for_catalog(
     .fetch_all(&mut **tx)
     .await?;
     Ok(rows.into_iter().map(|row| row.get("hash")).collect())
+}
+
+fn invalid_cursor() -> ApiError {
+    ApiError::bad_request("invalid_cursor", "cursor is invalid")
+}
+
+/// Sort key of an achievement page; cursors encode the last returned key so
+/// pages stay stable when achievements are added or unlocked between requests.
+#[derive(Debug, PartialEq)]
+struct PageKey {
+    unlocked_at: i64,
+    rarity: Option<f64>,
+    api_name: String,
+}
+
+impl PageKey {
+    fn of(view: &AchievementView) -> Self {
+        Self {
+            unlocked_at: view.unlocked_at.unwrap_or(-1),
+            rarity: view.rarity,
+            api_name: view.api_name.clone(),
+        }
+    }
+
+    fn encode(&self, state: AchievementState) -> String {
+        let name = hex::encode(self.api_name.as_bytes());
+        match state {
+            AchievementState::Unlocked => format!("a2.u.{}.{name}", self.unlocked_at),
+            AchievementState::Locked => match self.rarity {
+                Some(rarity) => format!("a2.l.{:x}.{name}", rarity.to_bits()),
+                None => format!("a2.l.n.{name}"),
+            },
+        }
+    }
+
+    fn decode(state: AchievementState, value: &str) -> Option<Self> {
+        let mut parts = value.splitn(4, '.');
+        if parts.next()? != "a2" {
+            return None;
+        }
+        let kind = parts.next()?;
+        let key = parts.next()?;
+        let api_name = String::from_utf8(hex::decode(parts.next()?).ok()?).ok()?;
+        match (state, kind) {
+            (AchievementState::Unlocked, "u") => Some(Self {
+                unlocked_at: key.parse().ok()?,
+                rarity: None,
+                api_name,
+            }),
+            (AchievementState::Locked, "l") => Some(Self {
+                unlocked_at: -1,
+                rarity: match key {
+                    "n" => None,
+                    bits => {
+                        let rarity = f64::from_bits(u64::from_str_radix(bits, 16).ok()?);
+                        if !rarity.is_finite() {
+                            return None;
+                        }
+                        Some(rarity)
+                    }
+                },
+                api_name,
+            }),
+            _ => None,
+        }
+    }
+}
+
+fn compare_page_keys(state: AchievementState, left: &PageKey, right: &PageKey) -> Ordering {
+    let by_name = || left.api_name.cmp(&right.api_name);
+    match state {
+        AchievementState::Unlocked => right.unlocked_at.cmp(&left.unlocked_at).then_with(by_name),
+        AchievementState::Locked => match (left.rarity, right.rarity) {
+            (Some(left_rarity), Some(right_rarity)) => {
+                left_rarity.total_cmp(&right_rarity).then_with(by_name)
+            }
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => by_name(),
+        },
+    }
 }

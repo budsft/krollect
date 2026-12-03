@@ -47,6 +47,13 @@ impl AssetStore {
             && validate_image_signature(&mime_type, &bytes).is_ok()
     }
 
+    /// Cheap check that registered bytes exist with the expected length.
+    pub async fn is_present(&self, hash: &str, byte_len: i64) -> bool {
+        tokio::fs::metadata(self.path_for(hash))
+            .await
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() as i64 == byte_len)
+    }
+
     pub async fn put(
         &self,
         database: &Database,

@@ -9,7 +9,14 @@ on:
   workflow_dispatch:
 
 jobs:
+  checks:
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/checks.yml
+
   publish:
+    needs: checks
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

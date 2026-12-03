@@ -1,6 +1,5 @@
 use axum::{
     Json,
-    body::Body,
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -145,8 +144,4 @@ impl IntoResponse for ApiError {
         }
         response
     }
-}
-
-pub fn map_body_limit_error() -> Response<Body> {
-    ApiError::PayloadTooLarge.into_response()
 }

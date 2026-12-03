@@ -65,6 +65,10 @@ impl TokenSet {
         ))
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.ingest.is_empty() && self.read.is_empty() && self.admin.is_empty()
+    }
+
     fn authenticate(&self, token: &str) -> Option<Scope> {
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         if contains_digest(&self.admin, &digest) {
@@ -118,8 +122,11 @@ where
             .ok_or(ApiError::Unauthorized)?
             .to_str()
             .map_err(|_| ApiError::Unauthorized)?;
+        // The authentication scheme name is case-insensitive (RFC 9110).
         let token = value
-            .strip_prefix("Bearer ")
+            .split_once(' ')
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, token)| token)
             .filter(|token| !token.is_empty() && token.len() <= 512)
             .ok_or(ApiError::Unauthorized)?;
         let scope = state

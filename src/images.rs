@@ -12,15 +12,29 @@ use tracing::{Instrument, instrument::WithSubscriber};
 
 use crate::{
     assets::AssetStore,
-    db::Database,
+    db::{AchievementImageSource, Database},
     error::ApiError,
     models::{valid_asset_identifier, valid_steam_asset_url},
 };
 
 const MAX_IMAGE_BYTES: usize = 512 * 1024;
 const MAX_METADATA_BYTES: usize = 4 * 1024 * 1024;
+/// Back-off after a failed provider metadata refresh for an AppID and language.
 const FAILURE_BACKOFF: Duration = Duration::from_secs(60 * 60);
+/// Back-off for one CDN URL after it failed, so a hung CDN host is not retried
+/// by every request.
+const CANDIDATE_FAILURE_BACKOFF: Duration = Duration::from_secs(60);
+/// Total time one request may spend trying CDN candidates in one pass.
+const CANDIDATE_BUDGET: Duration = Duration::from_secs(5);
+/// Total time one provider metadata refresh may take across all providers.
+const REFRESH_BUDGET: Duration = Duration::from_secs(8);
+/// Longest a request waits for another request's refresh of the same AppID.
+const LOCK_WAIT: Duration = Duration::from_secs(8);
+/// Provider metadata checked this recently is not fetched again in the foreground.
+const RECENT_REFRESH_MILLIS: i64 = 10 * 60 * 1_000;
 const SOURCE_REFRESH_AGE_MILLIS: i64 = 30 * 24 * 60 * 60 * 1_000;
+/// Expired entries are pruned from the in-memory maps beyond this size.
+const MAX_TRACKED_KEYS: usize = 4096;
 const CDN_HOSTS: [&str; 3] = [
     "cdn.cloudflare.steamstatic.com",
     "steamcdn-a.akamaihd.net",
@@ -33,11 +47,14 @@ pub struct ResolvedImage {
     pub bytes: Vec<u8>,
 }
 
+type FailureMap = Arc<Mutex<HashMap<String, Instant>>>;
+
 #[derive(Clone)]
 pub struct ImageResolver {
     client: reqwest::Client,
     app_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
-    failures: Arc<Mutex<HashMap<String, Instant>>>,
+    failures: FailureMap,
+    candidate_failures: FailureMap,
     #[cfg(test)]
     upstream_base: Option<String>,
 }
@@ -55,6 +72,7 @@ impl ImageResolver {
             client,
             app_locks: Arc::new(Mutex::new(HashMap::new())),
             failures: Arc::new(Mutex::new(HashMap::new())),
+            candidate_failures: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             upstream_base: None,
         })
@@ -72,73 +90,47 @@ impl ImageResolver {
         achievement_key: &str,
     ) -> Result<ResolvedImage, ApiError> {
         tracing::debug!("resolving achievement image");
-        let mut stored = db
+        let stored = db
             .achievement_image_source(source, app_id, language, achievement_key)
             .await?;
-        if let Some(image) = self
-            .try_candidates(
-                app_id,
-                stored.source_url.as_deref(),
-                stored.identifier.as_deref(),
-            )
-            .await
-        {
-            self.refresh_if_stale(
-                db,
-                source,
-                app_id,
-                language,
-                achievement_key,
-                stored.refreshed_at,
-            );
+        let urls = source_candidates(app_id, &stored);
+        if let Some(image) = self.try_candidates(app_id, &urls, false).await {
+            self.refresh_if_stale(db, source, app_id, language, achievement_key, &stored);
             return Ok(image);
         }
 
-        let app_lock = {
-            let mut locks = self.app_locks.lock().await;
-            locks
-                .entry(app_id.to_owned())
-                .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone()
-        };
+        let app_lock = self.app_lock(app_id).await;
         tracing::debug!("waiting for image refresh lock");
-        let _guard = app_lock.lock().await;
+        let Ok(_guard) = tokio::time::timeout(LOCK_WAIT, app_lock.lock()).await else {
+            tracing::debug!(reason = "lock_wait", "image refresh skipped");
+            return self
+                .legacy_asset(db, assets, stored.asset_hash.as_deref())
+                .await;
+        };
 
-        // Another request may have repaired the catalog while this request
-        // waited on the per-AppID lock.
-        stored = db
+        // Another request may have repaired the source while this request
+        // waited on the per-AppID lock; unchanged sources were just tried.
+        let current = db
             .achievement_image_source(source, app_id, language, achievement_key)
             .await?;
-        if let Some(image) = self
-            .try_candidates(
-                app_id,
-                stored.source_url.as_deref(),
-                stored.identifier.as_deref(),
-            )
-            .await
+        let current_urls = source_candidates(app_id, &current);
+        if current_urls != urls
+            && let Some(image) = self.try_candidates(app_id, &current_urls, false).await
         {
-            self.refresh_if_stale(
-                db,
-                source,
-                app_id,
-                language,
-                achievement_key,
-                stored.refreshed_at,
-            );
             return Ok(image);
         }
 
         let retry_key = format!("{app_id}:{language}");
-        if self
-            .failures
-            .lock()
-            .await
-            .get(&retry_key)
-            .is_some_and(|failed| failed.elapsed() < FAILURE_BACKOFF)
-        {
+        if is_recent(&self.failures, &retry_key, FAILURE_BACKOFF).await {
             tracing::debug!(reason = "failure_backoff", "image refresh skipped");
             return self
-                .legacy_asset(db, assets, stored.asset_hash.as_deref())
+                .legacy_asset(db, assets, current.asset_hash.as_deref())
+                .await;
+        }
+        if checked_within(current.resolved_at, RECENT_REFRESH_MILLIS) {
+            tracing::debug!(reason = "recent_refresh", "image refresh skipped");
+            return self
+                .legacy_asset(db, assets, current.asset_hash.as_deref())
                 .await;
         }
 
@@ -151,25 +143,33 @@ impl ImageResolver {
                 let refreshed = db
                     .achievement_image_source(source, app_id, language, achievement_key)
                     .await?;
-                if let Some(image) = self
-                    .try_candidates(
-                        app_id,
-                        refreshed.source_url.as_deref(),
-                        refreshed.identifier.as_deref(),
-                    )
-                    .await
-                {
+                // Freshly confirmed metadata earns one more attempt even for
+                // URLs that recently failed.
+                let refreshed_urls = source_candidates(app_id, &refreshed);
+                if let Some(image) = self.try_candidates(app_id, &refreshed_urls, true).await {
                     return Ok(image);
                 }
                 self.legacy_asset(db, assets, refreshed.asset_hash.as_deref())
                     .await
             }
             Err(()) => {
-                self.failures.lock().await.insert(retry_key, Instant::now());
-                self.legacy_asset(db, assets, stored.asset_hash.as_deref())
+                record(&self.failures, retry_key, FAILURE_BACKOFF).await;
+                self.legacy_asset(db, assets, current.asset_hash.as_deref())
                     .await
             }
         }
+    }
+
+    async fn app_lock(&self, app_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.app_locks.lock().await;
+        if locks.len() >= MAX_TRACKED_KEYS {
+            // Only this map holds an idle lock, so dropping it is safe.
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        locks
+            .entry(app_id.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     fn refresh_if_stale(
@@ -179,12 +179,9 @@ impl ImageResolver {
         app_id: &str,
         language: &str,
         achievement_key: &str,
-        refreshed_at: Option<i64>,
+        stored: &AchievementImageSource,
     ) {
-        let cutoff = chrono::Utc::now()
-            .timestamp_millis()
-            .saturating_sub(SOURCE_REFRESH_AGE_MILLIS);
-        if refreshed_at.is_some_and(|value| value > cutoff) {
+        if checked_within(last_checked(stored), SOURCE_REFRESH_AGE_MILLIS) {
             tracing::debug!(reason = "fresh_metadata", "image refresh skipped");
             return;
         }
@@ -198,13 +195,7 @@ impl ImageResolver {
         tracing::debug!("background image refresh scheduled");
         tokio::spawn(
             async move {
-                let app_lock = {
-                    let mut locks = resolver.app_locks.lock().await;
-                    locks
-                        .entry(app_id.clone())
-                        .or_insert_with(|| Arc::new(Mutex::new(())))
-                        .clone()
-                };
+                let app_lock = resolver.app_lock(&app_id).await;
                 let _guard = app_lock.lock().await;
 
                 let Ok(current) = db
@@ -214,21 +205,12 @@ impl ImageResolver {
                     tracing::debug!(reason = "metadata_unavailable", "image refresh skipped");
                     return;
                 };
-                let cutoff = chrono::Utc::now()
-                    .timestamp_millis()
-                    .saturating_sub(SOURCE_REFRESH_AGE_MILLIS);
-                if current.refreshed_at.is_some_and(|value| value > cutoff) {
+                if checked_within(last_checked(&current), SOURCE_REFRESH_AGE_MILLIS) {
                     tracing::debug!(reason = "fresh_metadata", "image refresh skipped");
                     return;
                 }
                 let retry_key = format!("{app_id}:{language}");
-                if resolver
-                    .failures
-                    .lock()
-                    .await
-                    .get(&retry_key)
-                    .is_some_and(|failed| failed.elapsed() < FAILURE_BACKOFF)
-                {
+                if is_recent(&resolver.failures, &retry_key, FAILURE_BACKOFF).await {
                     tracing::debug!(reason = "failure_backoff", "image refresh skipped");
                     return;
                 }
@@ -239,11 +221,7 @@ impl ImageResolver {
                 {
                     resolver.failures.lock().await.remove(&retry_key);
                 } else {
-                    resolver
-                        .failures
-                        .lock()
-                        .await
-                        .insert(retry_key, Instant::now());
+                    record(&resolver.failures, retry_key, FAILURE_BACKOFF).await;
                 }
             }
             .in_current_span()
@@ -281,31 +259,47 @@ impl ImageResolver {
         Ok(ResolvedImage { mime_type, bytes })
     }
 
+    /// Tries candidate URLs in order within `CANDIDATE_BUDGET`, skipping URLs
+    /// that failed within `CANDIDATE_FAILURE_BACKOFF` unless `retry_failed`.
     async fn try_candidates(
         &self,
         app_id: &str,
-        source_url: Option<&str>,
-        identifier: Option<&str>,
+        urls: &[String],
+        retry_failed: bool,
     ) -> Option<ResolvedImage> {
-        let identifier = identifier
-            .filter(|value| valid_asset_identifier(value))
-            .map(ToOwned::to_owned)
-            .or_else(|| source_url.and_then(crate::models::asset_identifier))?;
-        let mut urls = Vec::new();
-        if source_url.is_some_and(|url| valid_steam_asset_url(url, app_id)) {
-            urls.push(source_url.unwrap().to_owned());
-        }
-        for candidate in candidate_urls(app_id, &identifier) {
-            if !urls.contains(&candidate) {
-                urls.push(candidate);
+        let deadline = tokio::time::Instant::now() + CANDIDATE_BUDGET;
+        for (attempt, url) in urls.iter().enumerate() {
+            if !retry_failed
+                && is_recent(&self.candidate_failures, url, CANDIDATE_FAILURE_BACKOFF).await
+            {
+                tracing::debug!(
+                    attempt = attempt + 1,
+                    reason = "recent_failure",
+                    "image candidate skipped"
+                );
+                continue;
             }
-        }
-        for (attempt, url) in urls.into_iter().enumerate() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                tracing::debug!(reason = "candidate_budget", "image candidates abandoned");
+                return None;
+            }
             tracing::debug!(attempt = attempt + 1, "trying image candidate");
-            if let Ok(image) = self.fetch_image(&url, app_id).await {
-                tracing::debug!(bytes = image.bytes.len(), "image candidate resolved");
-                return Some(image);
+            match tokio::time::timeout(remaining, self.fetch_image(url, app_id)).await {
+                Ok(Ok(image)) => {
+                    self.candidate_failures.lock().await.remove(url);
+                    tracing::debug!(bytes = image.bytes.len(), "image candidate resolved");
+                    return Some(image);
+                }
+                Ok(Err(())) => {}
+                Err(_) => tracing::debug!(reason = "timeout", "image candidate rejected"),
             }
+            record(
+                &self.candidate_failures,
+                url.clone(),
+                CANDIDATE_FAILURE_BACKOFF,
+            )
+            .await;
         }
         tracing::debug!("image candidates exhausted");
         None
@@ -386,20 +380,31 @@ impl ImageResolver {
         async {
             let started = Instant::now();
             tracing::info!("image metadata refresh started");
-            let result = if self
-                .refresh_official(db, source, app_id, language)
-                .await
-                .is_ok()
-            {
-                Ok(())
-            } else {
-                tracing::debug!(
-                    provider = "steam_hunters",
-                    "trying metadata provider fallback"
-                );
-                self.refresh_steam_hunters(db, source, app_id, language)
+            let refresh = async {
+                if self
+                    .refresh_official(db, source, app_id, language)
                     .await
+                    .is_ok()
+                {
+                    Ok(())
+                } else {
+                    tracing::debug!(
+                        provider = "steam_hunters",
+                        "trying metadata provider fallback"
+                    );
+                    self.refresh_steam_hunters(db, source, app_id, language)
+                        .await
+                }
             };
+            let result = tokio::time::timeout(REFRESH_BUDGET, refresh)
+                .await
+                .unwrap_or_else(|_| {
+                    tracing::debug!(
+                        reason = "refresh_budget",
+                        "image metadata refresh abandoned"
+                    );
+                    Err(())
+                });
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             if result.is_ok() {
                 tracing::info!(elapsed_ms, "image metadata refresh completed");
@@ -555,6 +560,69 @@ fn upstream_error_reason(error: &reqwest::Error) -> &'static str {
     } else {
         "network_error"
     }
+}
+
+/// Ordered, de-duplicated CDN URLs for a stored image source. The newer of
+/// the catalog source and the resolver-discovered source is tried first.
+fn source_candidates(app_id: &str, stored: &AchievementImageSource) -> Vec<String> {
+    let catalog = (stored.source_url.as_deref(), stored.identifier.as_deref());
+    let resolved = (
+        stored.resolved_source_url.as_deref(),
+        stored.resolved_identifier.as_deref(),
+    );
+    let ordered = if stored.resolved_at > stored.refreshed_at {
+        [resolved, catalog]
+    } else {
+        [catalog, resolved]
+    };
+    let mut urls = Vec::new();
+    for (source_url, identifier) in ordered {
+        let Some(identifier) = identifier
+            .filter(|value| valid_asset_identifier(value))
+            .map(ToOwned::to_owned)
+            .or_else(|| source_url.and_then(crate::models::asset_identifier))
+        else {
+            continue;
+        };
+        let source_url = source_url.filter(|url| valid_steam_asset_url(url, app_id));
+        for url in source_url
+            .map(ToOwned::to_owned)
+            .into_iter()
+            .chain(candidate_urls(app_id, &identifier))
+        {
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
+    }
+    urls
+}
+
+/// The latest time a catalog upload or the resolver confirmed the source.
+fn last_checked(stored: &AchievementImageSource) -> Option<i64> {
+    stored.refreshed_at.max(stored.resolved_at)
+}
+
+fn checked_within(checked_at: Option<i64>, window_millis: i64) -> bool {
+    let cutoff = chrono::Utc::now()
+        .timestamp_millis()
+        .saturating_sub(window_millis);
+    checked_at.is_some_and(|value| value > cutoff)
+}
+
+async fn is_recent(map: &Mutex<HashMap<String, Instant>>, key: &str, ttl: Duration) -> bool {
+    map.lock()
+        .await
+        .get(key)
+        .is_some_and(|failed| failed.elapsed() < ttl)
+}
+
+async fn record(map: &Mutex<HashMap<String, Instant>>, key: String, ttl: Duration) {
+    let mut map = map.lock().await;
+    if map.len() >= MAX_TRACKED_KEYS {
+        map.retain(|_, failed| failed.elapsed() < ttl);
+    }
+    map.insert(key, Instant::now());
 }
 
 fn candidate_urls(app_id: &str, identifier: &str) -> Vec<String> {
@@ -782,6 +850,8 @@ mod tests {
                 // An available image with stale metadata schedules a background refresh.
                 sqlx::query("UPDATE achievement_definitions SET image_source_refreshed_at = NULL")
                     .execute(&state.db.pool).await.unwrap();
+                sqlx::query("UPDATE achievement_image_sources SET refreshed_at = 0")
+                    .execute(&state.db.pool).await.unwrap();
                 assert!(resolver.resolve(&state.db, &state.assets, "steam", "480", "english", "A").await.is_ok());
                 tokio::time::timeout(Duration::from_secs(2), async {
                     loop {
@@ -789,7 +859,24 @@ mod tests {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 }).await.unwrap();
+                // Provider results live in the resolver table; catalog rows keep
+                // exactly what the client uploaded.
+                let (identifier, resolved_at): (Option<String>, i64) = sqlx::query_as(
+                    "SELECT identifier, refreshed_at FROM achievement_image_sources WHERE api_name = 'A'")
+                    .fetch_one(&state.db.pool).await.unwrap();
+                assert_eq!(identifier.as_deref(), Some("winner.jpg"));
+                assert!(resolved_at > 0);
+                let catalog_refreshed: Option<i64> = sqlx::query_scalar(
+                    "SELECT image_source_refreshed_at FROM achievement_definitions WHERE api_name = 'A'")
+                    .fetch_one(&state.db.pool).await.unwrap();
+                assert_eq!(catalog_refreshed, None);
                 healthy.store(false, Ordering::SeqCst);
+                // Metadata checked moments ago is not fetched again.
+                let starts = capture.text().matches("image metadata refresh started").count();
+                assert!(resolver.resolve(&state.db, &state.assets, "steam", "480", "english", "A").await.is_err());
+                assert_eq!(starts, capture.text().matches("image metadata refresh started").count());
+                sqlx::query("UPDATE achievement_image_sources SET refreshed_at = 0")
+                    .execute(&state.db.pool).await.unwrap();
                 assert!(resolver.resolve(&state.db, &state.assets, "steam", "480", "english", "A").await.is_err());
                 let starts = capture.text().matches("image metadata refresh started").count();
                 assert!(resolver.resolve(&state.db, &state.assets, "steam", "480", "english", "A").await.is_err());
@@ -801,7 +888,8 @@ mod tests {
             let logs = capture.text();
             for expected in ["status=404", "http_status", "body_too_large", "invalid_json",
                 "trying metadata provider fallback", "trying metadata endpoint", "fresh_metadata",
-                "failure_backoff", "trying legacy asset fallback", "image metadata refresh failed"] {
+                "failure_backoff", "trying legacy asset fallback", "image metadata refresh failed",
+                "recent_refresh", "recent_failure"] {
                 assert!(logs.contains(expected), "missing {expected}: {logs}");
             }
             for line in logs.lines().filter(|line| line.contains("image metadata refresh") || line.contains("upstream request")) {

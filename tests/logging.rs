@@ -634,6 +634,9 @@ async fn successful_ingestion_and_asset_operations_emit_info_events() {
 async fn database_writer_wait_timeout_is_reported_as_a_request_timeout() {
     let app = app().await;
     let held_permit = app.state.db.writer.clone().acquire_owned().await.unwrap();
+    // The request only waits on the held permit, so a paused clock jumps
+    // straight to the 30-second request timeout instead of sleeping through it.
+    tokio::time::pause();
     let (dispatch, capture) = capture(LevelFilter::INFO);
     let payload = serde_json::json!({
         "source": "steam",

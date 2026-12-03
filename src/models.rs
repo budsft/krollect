@@ -1,7 +1,8 @@
-use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::time::{SystemTime, UNIX_EPOCH};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use url::Url;
 use uuid::Uuid;
 
@@ -41,6 +42,15 @@ pub struct UnlockInput {
     pub achievement_key: String,
     #[serde(rename = "unlockedAt")]
     pub unlocked_at: Option<FlexibleTimestamp>,
+}
+
+/// Current wall-clock time in Unix milliseconds.
+pub fn unix_millis_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,9 +93,11 @@ impl<'de> Deserialize<'de> for FlexibleTimestamp {
             where
                 E: serde::de::Error,
             {
-                DateTime::parse_from_rfc3339(value)
-                    .map(|value| FlexibleTimestamp(value.timestamp_millis()))
-                    .map_err(|_| E::custom("timestamp must be RFC3339"))
+                let parsed = OffsetDateTime::parse(value, &Rfc3339)
+                    .map_err(|_| E::custom("timestamp must be RFC3339"))?;
+                i64::try_from(parsed.unix_timestamp_nanos().div_euclid(1_000_000))
+                    .map(FlexibleTimestamp)
+                    .map_err(|_| E::custom("timestamp is outside the supported range"))
             }
         }
         deserializer.deserialize_any(TimestampVisitor)
@@ -677,4 +689,39 @@ pub fn validate_mime(mime: &str) -> Result<(), ApiError> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(value: serde_json::Value) -> Option<i64> {
+        serde_json::from_value::<FlexibleTimestamp>(value)
+            .ok()
+            .map(|timestamp| timestamp.0)
+    }
+
+    #[test]
+    fn flexible_timestamps_accept_rfc3339_and_unix_milliseconds() {
+        for (input, expected) in [
+            ("2026-09-19T00:00:00Z", Some(1_789_776_000_000)),
+            ("2026-09-19T00:00:00.123456789Z", Some(1_789_776_000_123)),
+            ("2026-09-19T00:00:00.9999Z", Some(1_789_776_000_999)),
+            ("2026-09-19T02:00:00+02:00", Some(1_789_776_000_000)),
+            ("2026-09-18T17:00:00-07:00", Some(1_789_776_000_000)),
+            ("2026-09-19t00:00:00z", Some(1_789_776_000_000)),
+            ("2026-09-19T00:00Z", None),
+            ("2026-09-19T00:00:00", None),
+            ("2026-02-30T00:00:00Z", None),
+            (" 2026-09-19T00:00:00Z", None),
+        ] {
+            assert_eq!(parse(serde_json::json!(input)), expected, "{input}");
+        }
+        assert_eq!(
+            parse(serde_json::json!(1_789_776_000_000_u64)),
+            Some(1_789_776_000_000)
+        );
+        assert_eq!(parse(serde_json::json!(-1)), None);
+        assert!(unix_millis_now() > 1_789_776_000_000);
+    }
 }

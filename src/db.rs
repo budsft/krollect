@@ -1,6 +1,5 @@
 use std::{cmp::Ordering, collections::BTreeMap, time::Duration};
 
-use chrono::Utc;
 use sqlx::{
     Row, Sqlite, SqlitePool, Transaction,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous},
@@ -101,7 +100,7 @@ impl Database {
         validate_progress(request)?;
         let _permit = self.acquire_writer().await?;
         let mut tx = self.pool.begin().await?;
-        let now = Utc::now().timestamp_millis();
+        let now = crate::models::unix_millis_now();
         let mut sessions_inserted = 0;
         let mut sessions_unchanged = 0;
         let mut unlocks_inserted = 0;
@@ -240,7 +239,7 @@ impl Database {
     ) -> Result<CatalogResponse, ApiError> {
         validate_catalog(source, source_game_id, language, request)?;
         let _permit = self.acquire_writer().await?;
-        let now = Utc::now().timestamp_millis();
+        let now = crate::models::unix_millis_now();
         let mut tx = self.pool.begin().await?;
         let game_id = ensure_game(&mut tx, source, source_game_id, now).await?;
         let existing = sqlx::query(
@@ -564,7 +563,7 @@ impl Database {
         .bind(hash)
         .bind(mime_type)
         .bind(byte_len)
-        .bind(Utc::now().timestamp_millis())
+        .bind(crate::models::unix_millis_now())
         .execute(&self.pool)
         .await?;
         let _ = result;
@@ -999,7 +998,7 @@ impl Database {
         let game_id = self.game_id(source, source_game_id).await?;
         let _permit = self.acquire_writer().await?;
         let mut tx = self.pool.begin().await?;
-        let now = Utc::now().timestamp_millis();
+        let now = crate::models::unix_millis_now();
         sqlx::query(
             "INSERT INTO achievement_image_sources(game_id, language, api_name, identifier, source_url, refreshed_at)
              SELECT DISTINCT c.game_id, c.language, d.api_name, NULL, NULL, ?3

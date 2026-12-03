@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Krollect API",
-    "version": "0.1.4",
+    "version": "0.1.5",
     "description": "Authoritative playtime and achievement storage for Krotrek. Timestamps are RFC3339 on the wire and stored as Unix milliseconds."
   },
   "servers": [{"url": "/"}],

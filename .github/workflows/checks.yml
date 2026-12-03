@@ -2,6 +2,11 @@ name: Checks
 
 on:
   pull_request:
+  # Validates main between releases and saves the caches that pull requests
+  # and release builds restore.
+  push:
+    branches:
+      - main
   workflow_call:
 
 permissions:

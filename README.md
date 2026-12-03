@@ -133,7 +133,7 @@ docker compose pull
 docker compose up -d
 ```
 
-Set `KROLLECT_IMAGE=ghcr.io/budsft/krollect:0.1.4` in `.env` to pin a
+Set `KROLLECT_IMAGE=ghcr.io/budsft/krollect:0.1.5` in `.env` to pin a
 published release. If publishing reports a package
 permission error for an existing package, open its **Package settings** and under
 **Manage Actions access** add `budsft/krollect` with the **Write** role.

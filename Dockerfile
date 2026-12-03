@@ -1,4 +1,4 @@
-FROM rust:1.94-bookworm AS builder
+FROM rust:1.94-bookworm@sha256:6ae102bdbf528294bc79ad6e1fae682f6f7c2a6e6621506ba959f9685b308a55 AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY migrations ./migrations
@@ -6,7 +6,7 @@ COPY src ./src
 COPY openapi.json README.md ./
 RUN cargo build --release --locked
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 RUN groupadd --system --gid 10001 krollect \
  && useradd --system --uid 10001 --gid krollect --home-dir /var/lib/krollect --no-create-home krollect \
  && mkdir -p /var/lib/krollect/data/assets \

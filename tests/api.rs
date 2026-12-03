@@ -1090,3 +1090,37 @@ async fn health_probes_bypass_the_shared_request_limit() {
         assert_eq!(request.await.unwrap().unwrap().status(), StatusCode::OK);
     }
 }
+
+#[tokio::test]
+async fn pre_epoch_timestamps_are_rejected_as_bad_requests() {
+    let TestApp { router, _dir, .. } = app().await;
+    let progress = serde_json::json!({
+        "source": "steam", "sourceGameId": "480",
+        "sessions": [{
+            "sessionId": Uuid::new_v4(), "durationSeconds": 1,
+            "endedAt": "1969-12-31T23:59:59Z"
+        }],
+        "achievements": []
+    });
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/sync/progress")
+                .header("authorization", "Bearer ingest-token")
+                .header("content-type", "application/json")
+                .body(Body::from(progress.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let json = body_json(response).await;
+    assert_eq!(json["error"]["code"], "invalid_json");
+    assert!(
+        json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("non-negative")
+    );
+}

@@ -1151,3 +1151,69 @@ async fn database_parent_directories_are_created() {
     AppState::from_settings(&settings).await.unwrap();
     assert!(database.is_file());
 }
+
+#[tokio::test]
+async fn health_probes_bypass_the_shared_request_limit() {
+    let TestApp {
+        router,
+        state,
+        _dir,
+    } = app().await;
+    // Every progress request waits on the held writer permit while holding
+    // one of the 256 shared request permits.
+    let writer = state.db.writer.clone().acquire_owned().await.unwrap();
+    let progress = serde_json::json!({
+        "source": "steam", "sourceGameId": "480", "sessions": [], "achievements": []
+    })
+    .to_string();
+    let blocked = (0..256)
+        .map(|_| {
+            tokio::spawn(
+                router.clone().oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/sync/progress")
+                        .header("authorization", "Bearer ingest-token")
+                        .header("content-type", "application/json")
+                        .body(Body::from(progress.clone()))
+                        .unwrap(),
+                ),
+            )
+        })
+        .collect::<Vec<_>>();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let read = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        router.clone().oneshot(
+            Request::builder()
+                .uri("/api/v1/games")
+                .header("authorization", "Bearer read-token")
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await;
+    assert!(
+        read.is_err(),
+        "other API routes must share the saturated limit"
+    );
+
+    for probe in ["/health/live", "/health/ready"] {
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            router
+                .clone()
+                .oneshot(Request::builder().uri(probe).body(Body::empty()).unwrap()),
+        )
+        .await
+        .expect("health probes must not wait for request permits")
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{probe}");
+    }
+
+    drop(writer);
+    for request in blocked {
+        assert_eq!(request.await.unwrap().unwrap().status(), StatusCode::OK);
+    }
+}

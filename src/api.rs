@@ -9,7 +9,7 @@ use axum::{
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use tower::{ServiceBuilder, limit::ConcurrencyLimitLayer};
+use tower::{ServiceBuilder, limit::GlobalConcurrencyLimitLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::{
@@ -27,9 +27,14 @@ use crate::{
 const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    // Health probes stay outside the request limit so an overloaded but
+    // working server is not reported unhealthy and restarted.
+    let health = Router::new()
         .route("/health/live", get(live))
         .route("/health/ready", get(ready))
+        .with_state(state.clone())
+        .layer(axum::middleware::from_fn(request_timeout));
+    Router::new()
         .route("/openapi.json", get(openapi))
         .route(
             "/api/v1/sync/progress",
@@ -74,10 +79,14 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
         .layer(axum::middleware::from_fn(json_payload_too_large))
         .layer(
+            // Router layers wrap each route separately, so the limit must use
+            // one shared semaphore to bound the whole API rather than each
+            // route on its own.
             ServiceBuilder::new()
-                .layer(ConcurrencyLimitLayer::new(256))
+                .layer(GlobalConcurrencyLimitLayer::new(256))
                 .layer(axum::middleware::from_fn(request_timeout)),
         )
+        .merge(health)
         // Keep a Router layer boundary here: FromFn otherwise forwards readiness
         // to the limiter before entering the logger, hiding the permit wait.
         .layer(axum::middleware::from_fn(crate::observability::log_request))

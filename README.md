@@ -160,8 +160,11 @@ docker compose exec krollect /usr/local/bin/krollect healthcheck
 ```
 
 Readiness checks SQLite connectivity and asset-directory metadata; it does
-not verify write access or free disk space. Probes share the server's request
-limits, so sustained overload can also make the container unhealthy.
+not verify write access or free disk space. API requests share one limit of
+256 in-flight requests; health probes bypass it and keep only the 30-second
+request timeout, so a saturated but working server stays healthy. Readiness
+still needs a database connection, so sustained database contention can make
+the container unhealthy.
 Successful checks stay quiet at INFO logging. The `unless-stopped` restart
 policy does not restart a container solely because it becomes unhealthy.
 

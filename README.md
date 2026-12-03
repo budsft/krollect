@@ -87,8 +87,8 @@ progress bodies are limited to 256 KiB and catalog bodies to 4 MiB.
 
 Krollect requires Rust 1.94 or newer. The **Checks** workflow runs
 `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`,
-`cargo test --locked`, and `cargo audit` on pull requests and before every
-image publish. It caches compiled dependencies and the `cargo-audit` binary;
+`cargo test --locked`, and `cargo audit` on pull requests, on pushes to `main`,
+and before every image publish. It caches compiled dependencies and the `cargo-audit` binary;
 caches are saved only from `main`, keyed by the exact `rustc` version and
 `Cargo.lock`, and pull requests restore them without writing their own. Dependabot opens security fixes as they are published and weekly
 grouped updates for Cargo crates, GitHub Actions, and the digest-pinned Docker
@@ -103,17 +103,27 @@ storage.
 
 ### Docker Compose and GHCR
 
-Compose uses `ghcr.io/budsft/krollect:latest`. The **Publish Docker image**
-GitHub Actions workflow publishes a Linux AMD64 image on every push to `main`
-and on version tags such as `v0.1.4`, once the **Checks** job passes; a
-failing check publishes nothing. It can also be run manually from the
-repository's **Actions** tab on `main`. Main publishes `latest` and
-`sha-<full-commit-SHA>` tags; version tags publish `v0.1.4`, `0.1.4`, and the
-commit-SHA tag without changing `latest`. Release tags must match the version
-in `Cargo.toml`. The workflow uses the automatic `GITHUB_TOKEN` with
-`packages: write`; no additional registry secret is needed.
-The workflow must be pushed to `main` and complete successfully before the
-first image is available.
+Compose uses `ghcr.io/budsft/krollect:latest`. Images are published only for
+release tags: the **Publish Docker image** GitHub Actions workflow builds a
+Linux AMD64 image when a `vX.Y.Z` tag is pushed, once the **Checks** job
+passes; a failing check publishes nothing. Pushes to `main` run Checks without
+publishing. A release publishes `vX.Y.Z`, `X.Y.Z`, and
+`sha-<full-commit-SHA>`, and moves `latest` only when it is the highest
+`vX.Y.Z` tag, so releasing a fix for an older line leaves `latest` alone.
+Pre-release tags such as `v0.2.0-rc1` do not publish. The workflow uses the
+automatic `GITHUB_TOKEN` with `packages: write`; no additional registry secret
+is needed.
+
+To release, bump `version` in `Cargo.toml` (the tag must match it), merge that
+to `main`, then tag the merge commit:
+
+```sh
+git tag v0.1.5
+git push origin v0.1.5
+```
+
+To re-publish an existing release, run the workflow from the repository's
+**Actions** tab with the release tag selected as the ref.
 
 Copy `.env.example` to `.env`, set the ingest and read token fingerprints,
 then start or update the service:
@@ -123,9 +133,8 @@ docker compose pull
 docker compose up -d
 ```
 
-Set `KROLLECT_IMAGE=ghcr.io/budsft/krollect:0.1.4` or
-`KROLLECT_IMAGE=ghcr.io/budsft/krollect:sha-<full-commit-SHA>` in `.env`
-to pin a published release or build. If publishing reports a package
+Set `KROLLECT_IMAGE=ghcr.io/budsft/krollect:0.1.4` in `.env` to pin a
+published release. If publishing reports a package
 permission error for an existing package, open its **Package settings** and under
 **Manage Actions access** add `budsft/krollect` with the **Write** role.
 

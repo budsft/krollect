@@ -2,7 +2,7 @@
 
 Measured on 2026-09-27, Linux x86_64, Rust 1.98.1 release profile, Docker Engine
 29.8.1. These are local measurements, not capacity guarantees or SSD endurance
-measurements. The production Dockerfile uses Rust 1.88; compiler and hardware
+measurements. The Dockerfile used Rust 1.88 at the time; compiler and hardware
 changes may change performance.
 
 ## Method
@@ -10,9 +10,9 @@ changes may change performance.
 Built the original server from an isolated source snapshot, then the changed
 server with the same Cargo.lock, compiler, release profile, and runtime image.
 Each run used a disposable container with a fresh temporary database/assets,
-Docker's local driver (10m × 3 files), and a 1m non-blocking buffer. The live
-combined deployment was not changed. A Python standard-library HTTP client
-used persistent connections and consumed response bodies.
+Docker's local driver (10m × 3 files), and a 1m non-blocking buffer. A Python
+standard-library HTTP client used persistent connections and consumed response
+bodies.
 
 Seeded one Steam game (480) with a 60-second session. The workload cycled equally
 between an authenticated game-summary GET, an authenticated duplicate upload

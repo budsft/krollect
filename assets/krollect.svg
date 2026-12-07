@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>Krollect</title>
+  <rect x="8" y="8" width="112" height="112" rx="25" fill="#263a4c"/>
+  <!-- An achievement star settling into a storage stack. -->
+  <g transform="translate(0 4)">
+    <path d="M64.0 23.0L69.3 34.7L82.1 36.1L72.6 44.8L75.2 57.4L64.0 51.0L52.8 57.4L55.4 44.8L45.9 36.1L58.7 34.7Z" fill="#f1c766" stroke="#f1c766" stroke-width="5" stroke-linejoin="round"/>
+    <g fill="none" stroke="#6ed4f2" stroke-width="10" stroke-linecap="round">
+      <path d="M30 60C34 79 94 79 98 60"/>
+      <path d="M30 79C34 98 94 98 98 79"/>
+    </g>
+  </g>
+</svg>

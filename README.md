@@ -1,13 +1,13 @@
+<img src="assets/krollect.svg" alt="" width="96" height="96">
+
 # Krollect
 
-Krollect is the authoritative, low-resource server for Krotrek play sessions,
-achievement observations, localized achievement catalogs, and cached
-achievement images. Krotrek uploads durable observations; Krollect owns the
-canonical server record and exposes authenticated read APIs for future
-consumers such as Kronoir.
-
-The old Kronoir game-sync endpoint is intentionally not implemented. Krotrek
-should be configured with a Krollect base URL and `/api/v1` routes.
+Krollect is the authoritative, low-resource, self-hosted server for
+[Krotrek](https://github.com/budsft/krotrek) play sessions, achievement
+observations, localized achievement catalogs, and cached achievement images.
+Krotrek, a Linux client, uploads durable observations; Krollect owns the
+canonical server record and exposes authenticated read APIs for other
+consumers.
 
 ## Storage choice
 

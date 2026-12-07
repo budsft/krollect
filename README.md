@@ -1,3 +1,5 @@
+<img src="assets/krollect.svg" alt="" width="96" height="96">
+
 # Krollect
 
 Krollect is the authoritative, low-resource server for Krotrek play sessions,
